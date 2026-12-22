@@ -27,6 +27,7 @@ public final class CoreServerService extends Service {
     private OpenUrlWatcher openUrlWatcher;
     private CoreEventWatcher coreEventWatcher;
     private com.agy.runtime.McpConfigWatcher mcpConfigWatcher;
+    private com.agy.runtime.PluginCliWatcher pluginCliWatcher;
     private CoreProcessSupervisor supervisor;
     private com.agy.log.LogRingBuffer logBuffer;
     private com.agy.gateway.SystemGatewayServer gatewayServer;
@@ -67,6 +68,9 @@ public final class CoreServerService extends Service {
 
         mcpConfigWatcher = new com.agy.runtime.McpConfigWatcher(this, runtime);
         mcpConfigWatcher.start();
+
+        pluginCliWatcher = new com.agy.runtime.PluginCliWatcher(runtime);
+        pluginCliWatcher.start();
     }
 
     private void startBackgroundDaemonOnce() {
@@ -157,6 +161,9 @@ public final class CoreServerService extends Service {
         }
         if (mcpConfigWatcher != null) {
             mcpConfigWatcher.stop();
+        }
+        if (pluginCliWatcher != null) {
+            pluginCliWatcher.stop();
         }
         if (wakeLock != null) {
             wakeLock.release();

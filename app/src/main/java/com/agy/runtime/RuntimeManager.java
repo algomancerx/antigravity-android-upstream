@@ -200,7 +200,7 @@ public final class RuntimeManager {
     }
 
     /** Fails closed (returns true) if CPU capabilities cannot be verified. */
-    private static boolean shouldPreloadLseCompat() {
+    public static boolean shouldPreloadLseCompat() {
         try {
             File cpuInfoFile = new File("/proc/cpuinfo");
             if (!cpuInfoFile.isFile() || !cpuInfoFile.canRead()) {
