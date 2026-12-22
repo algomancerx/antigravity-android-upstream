@@ -5,10 +5,13 @@ import android.util.Log;
 import com.agy.util.ShellQuote;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Wraps dynamically linked glibc {@code linux_arm64} plugin CLI binaries so they
@@ -27,6 +30,11 @@ public final class PluginCliWrapper {
     private static final String TAG = "PluginCliWrapper";
     private static final String REAL_SUFFIX = ".real";
     private static final String WRAPPER_MARKER = "# AGY glibc plugin CLI wrapper";
+    private static final String SHIM_MARKER = "# AGY glibc plugin CLI shim";
+    private static final String DELEGATOR_MARKER = "# AGY plugin CLI shim delegator";
+    private static final Pattern PLUGIN_SHIM_PATTERN = Pattern.compile(
+            "ANTIGRAVITY_PLUGIN_CLI_TOKEN='([^']*)'\\s+exec\\s+['\"]?[^\\s'\"]*libloader\\.so['\"]?\\s+plugin-cli\\s+([A-Za-z0-9_.-]+)\\s+\"\\$@\"");
+    private static final int MAX_SHIM_SIZE = 4096;
     private static final int EM_AARCH64 = 183;
     private static final int PT_INTERP = 3;
     private static final int ELF64_EHDR_SIZE = 64;
@@ -72,7 +80,187 @@ public final class PluginCliWrapper {
         int wrapped = 0;
         wrapped += scanPluginBinRoot(new File(appData, "plugin_bin"), loader, libDir, preloadLse);
         wrapped += scanPluginDataRoot(new File(appData, "plugin_data"), loader, libDir, preloadLse);
+        wrapped += scanPluginShims(runtime);
         return wrapped;
+    }
+
+    /**
+     * Scans {@code plugin_cli_shims/<session>/*} under {@code appDataDir} and
+     * rewrites generated {@code #!/bin/sh ... libloader.so plugin-cli} shims
+     * so they run {@code liblanguage_server.so plugin-cli} through the bundled
+     * glibc loader with Android DNS/TLS/PATH setup, and installs a delegating
+     * shim in {@code $PREFIX/bin/<cli>} when missing or AGY-managed.
+     */
+    public static int scanPluginShims(RuntimeManager runtime) {
+        if (runtime == null) {
+            return 0;
+        }
+        File appData = runtime.getAppDataDir();
+        if (appData == null || !appData.isDirectory()) {
+            return 0;
+        }
+        File shimsRoot = new File(appData, "plugin_cli_shims");
+        if (!shimsRoot.isDirectory()) {
+            return 0;
+        }
+        File[] sessionDirs = shimsRoot.listFiles();
+        if (sessionDirs == null) {
+            return 0;
+        }
+        int rewritten = 0;
+        for (File sessionDir : sessionDirs) {
+            if (!sessionDir.isDirectory()) {
+                continue;
+            }
+            File[] shims = sessionDir.listFiles();
+            if (shims == null) {
+                continue;
+            }
+            for (File shim : shims) {
+                if (shim.isFile() && rewritePluginShimIfNeeded(shim, runtime)) {
+                    rewritten++;
+                }
+            }
+        }
+        return rewritten;
+    }
+
+    /**
+     * Rewrites a single {@code plugin_cli_shims/<session>/<cli>} file in place
+     * if it uses the broken {@code #!/bin/sh ... libloader.so plugin-cli} form.
+     */
+    public static boolean rewritePluginShimIfNeeded(File shim, RuntimeManager runtime) {
+        if (shim == null || runtime == null || !shim.isFile()) {
+            return false;
+        }
+        String name = shim.getName();
+        if (shouldIgnoreFileName(name) || isSymlink(shim) || shim.length() > MAX_SHIM_SIZE) {
+            return false;
+        }
+        File loader = new File(runtime.getBinDir(), RuntimePaths.LOADER_NAME);
+        File core = new File(runtime.getBinDir(), RuntimePaths.CORE_NAME);
+        File libDir = runtime.getLibDir();
+        File homeDir = runtime.appContext().getFilesDir();
+        File certFile = runtime.getCertFile();
+        File appData = runtime.getAppDataDir();
+        if (!loader.isFile() || !core.isFile() || !libDir.isDirectory()) {
+            return false;
+        }
+
+        String text;
+        try {
+            byte[] data = readFile(shim);
+            text = new String(data, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            return false;
+        }
+        if (text.contains(SHIM_MARKER)) {
+            return false;
+        }
+        Matcher m = PLUGIN_SHIM_PATTERN.matcher(text);
+        if (!m.find()) {
+            return false;
+        }
+        String token = m.group(1);
+        String cliName = m.group(2);
+        boolean preloadLse = new File(libDir, "liblse_compat.so").isFile()
+                && RuntimeManager.shouldPreloadLseCompat();
+
+        File pluginBinDir = new File(new File(appData, "plugin_bin"), cliName);
+        String rewritten = buildPluginShimScript(
+                loader, libDir, core, homeDir, certFile, pluginBinDir,
+                token, cliName, preloadLse);
+        File tmp = new File(shim.getParentFile(), "." + name + ".shim." + System.nanoTime() + ".tmp");
+        try {
+            writeFile(tmp, rewritten.getBytes(StandardCharsets.UTF_8));
+            tmp.setReadable(true, false);
+            tmp.setExecutable(true, false);
+            if (!tmp.renameTo(shim)) {
+                tmp.delete();
+                Log.w(TAG, "cannot replace plugin shim " + shim);
+                return false;
+            }
+            Log.i(TAG, "rewrote plugin CLI shim: " + shim.getAbsolutePath());
+            installPrefixDelegator(runtime, cliName, new File(pluginBinDir, cliName));
+            return true;
+        } catch (IOException e) {
+            tmp.delete();
+            Log.w(TAG, "failed rewriting plugin shim " + shim + ": " + e.getMessage());
+            return false;
+        }
+    }
+
+    static String buildPluginShimScript(File loader,
+                                        File libDir,
+                                        File core,
+                                        File homeDir,
+                                        File certFile,
+                                        File pluginBinDir,
+                                        String token,
+                                        String cliName,
+                                        boolean preloadLseCompat) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("#!/system/bin/sh\n");
+        sb.append(SHIM_MARKER).append(" (auto-generated for Android Bionic)\n");
+        sb.append("unset LD_PRELOAD\n");
+        sb.append("unset LD_LIBRARY_PATH\n");
+        sb.append("export GODEBUG=\"netdns=go\"\n");
+        if (certFile != null) {
+            sb.append("export SSL_CERT_FILE=").append(ShellQuote.quote(certFile.getAbsolutePath())).append('\n');
+        }
+        if (pluginBinDir != null) {
+            sb.append("export PATH=").append(ShellQuote.quote(pluginBinDir.getAbsolutePath())).append(":\"$PATH\"\n");
+        }
+        if (homeDir != null) {
+            sb.append("cd ").append(ShellQuote.quote(homeDir.getAbsolutePath())).append(" || exit 1\n");
+        }
+        sb.append("ANTIGRAVITY_PLUGIN_CLI_TOKEN=").append(ShellQuote.quote(token));
+        sb.append(" exec ").append(ShellQuote.quote(loader.getAbsolutePath()));
+        sb.append(" --library-path ").append(ShellQuote.quote(libDir.getAbsolutePath()));
+        if (preloadLseCompat) {
+            File lseCompat = new File(libDir, "liblse_compat.so");
+            sb.append(" --preload ").append(ShellQuote.quote(lseCompat.getAbsolutePath()));
+        }
+        sb.append(' ').append(ShellQuote.quote(core.getAbsolutePath()));
+        sb.append(" plugin-cli ").append(ShellQuote.quote(cliName));
+        sb.append(" \"$@\"\n");
+        return sb.toString();
+    }
+
+    private static void installPrefixDelegator(RuntimeManager runtime, String cliName, File pluginBinFile) {
+        try {
+            File prefix = com.agy.install.EnvPaths.prefix(runtime.appContext());
+            File prefixBin = new File(prefix, "bin");
+            if (!prefixBin.isDirectory()) {
+                return;
+            }
+            File target = new File(prefixBin, cliName);
+            if (target.exists()) {
+                if (target.length() > MAX_SHIM_SIZE) {
+                    return;
+                }
+                String existing = new String(readFile(target), StandardCharsets.UTF_8);
+                if (!existing.contains(DELEGATOR_MARKER)) {
+                    return;
+                }
+            }
+            String script = "#!/system/bin/sh\n"
+                    + DELEGATOR_MARKER + "\n"
+                    + "if [ -n \"$ANTIGRAVITY_PLUGIN_SHIM_DIR\" ] && [ -f \"$ANTIGRAVITY_PLUGIN_SHIM_DIR/"
+                    + cliName + "\" ]; then\n"
+                    + "  exec /system/bin/sh \"$ANTIGRAVITY_PLUGIN_SHIM_DIR/" + cliName + "\" \"$@\"\n"
+                    + "fi\n"
+                    + "exec " + ShellQuote.quote(pluginBinFile.getAbsolutePath()) + " \"$@\"\n";
+            File tmp = new File(prefixBin, "." + cliName + ".deleg." + System.nanoTime() + ".tmp");
+            writeFile(tmp, script.getBytes(StandardCharsets.UTF_8));
+            tmp.setReadable(true, false);
+            tmp.setExecutable(true, false);
+            if (!tmp.renameTo(target)) {
+                tmp.delete();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "failed installing prefix delegator for " + cliName + ": " + t.getMessage());
+        }
     }
 
     public static int scanDirectory(File dir, File loader, File libDir, boolean preloadLseCompat) {
@@ -290,6 +478,26 @@ public final class PluginCliWrapper {
             return !expected.getCanonicalPath().equals(expected.getPath());
         } catch (IOException e) {
             return true;
+        }
+    }
+
+    private static byte[] readFile(File file) throws IOException {
+        try (FileInputStream in = new FileInputStream(file)) {
+            byte[] buf = new byte[(int) file.length()];
+            int offset = 0;
+            while (offset < buf.length) {
+                int n = in.read(buf, offset, buf.length - offset);
+                if (n < 0) {
+                    break;
+                }
+                offset += n;
+            }
+            if (offset == buf.length) {
+                return buf;
+            }
+            byte[] trimmed = new byte[offset];
+            System.arraycopy(buf, 0, trimmed, 0, offset);
+            return trimmed;
         }
     }
 

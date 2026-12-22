@@ -55,9 +55,11 @@ public final class PluginCliWatcher {
         }
         File pluginBinRoot = new File(appData, "plugin_bin");
         File pluginDataRoot = new File(appData, "plugin_data");
+        File pluginShimsRoot = new File(appData, "plugin_cli_shims");
 
         watchPluginBinRoot(pluginBinRoot);
         watchPluginDataRoot(pluginDataRoot);
+        watchPluginShimsRoot(pluginShimsRoot);
 
         schedule(() -> {
             writing.set(true);
@@ -161,6 +163,45 @@ public final class PluginCliWatcher {
         }
     }
 
+    private void watchPluginShimsRoot(final File root) {
+        if (!ensureDir(root)) {
+            return;
+        }
+        addObserver(root, (event, path) -> {
+            if (path == null) {
+                return;
+            }
+            File sessionDir = new File(root, path);
+            if (sessionDir.isDirectory()) {
+                schedule(() -> {
+                    watchPluginShimSessionDir(sessionDir);
+                    rewriteShimDirectorySafe(sessionDir);
+                });
+            }
+        });
+        File[] children = root.listFiles();
+        if (children != null) {
+            for (File child : children) {
+                if (child.isDirectory()) {
+                    watchPluginShimSessionDir(child);
+                }
+            }
+        }
+    }
+
+    private void watchPluginShimSessionDir(final File sessionDir) {
+        if (!sessionDir.isDirectory()) {
+            return;
+        }
+        addObserver(sessionDir, (event, path) -> {
+            if (writing.get() || PluginCliWrapper.shouldIgnoreFileName(path)) {
+                return;
+            }
+            final File candidate = new File(sessionDir, path);
+            schedule(() -> rewriteShimFileSafe(candidate));
+        });
+    }
+
     private void watchLeafBinDir(final File binDir) {
         if (!binDir.isDirectory()) {
             return;
@@ -214,6 +255,38 @@ public final class PluginCliWatcher {
         writing.set(true);
         try {
             PluginCliWrapper.wrapIfNeeded(file, loader, libDir, preloadLse);
+        } finally {
+            writing.set(false);
+        }
+    }
+
+    private void rewriteShimDirectorySafe(File dir) {
+        if (!running.get() || !dir.isDirectory()) {
+            return;
+        }
+        File[] files = dir.listFiles();
+        if (files == null) {
+            return;
+        }
+        writing.set(true);
+        try {
+            for (File file : files) {
+                if (file.isFile()) {
+                    PluginCliWrapper.rewritePluginShimIfNeeded(file, runtime);
+                }
+            }
+        } finally {
+            writing.set(false);
+        }
+    }
+
+    private void rewriteShimFileSafe(File file) {
+        if (!running.get() || !file.isFile()) {
+            return;
+        }
+        writing.set(true);
+        try {
+            PluginCliWrapper.rewritePluginShimIfNeeded(file, runtime);
         } finally {
             writing.set(false);
         }
