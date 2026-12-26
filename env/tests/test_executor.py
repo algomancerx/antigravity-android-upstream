@@ -235,7 +235,8 @@ class TestDaemonExecutor(unittest.TestCase):
             subprocess_calls.append((cmd, kwargs))
             return mock.Mock(returncode=0, stdout="", stderr="")
 
-        with mock.patch.object(executor.subprocess, "run", side_effect=fake_run):
+        with mock.patch.dict(os.environ, {"AGY_GATEWAY_PORT": "", "AGY_GATEWAY_TOKEN": ""}, clear=False), \
+                mock.patch.object(executor.subprocess, "run", side_effect=fake_run):
             executor._run_task_worker(task)
 
         # Must never create pwn_marker and must never invoke shell=True for prompt tasks
@@ -278,6 +279,93 @@ class TestDaemonExecutor(unittest.TestCase):
         self.assertEqual(os.path.normcase(dumped["HOME"]), os.path.normcase(self.home_dir))
         self.assertEqual(os.path.normcase(dumped["PREFIX"]), os.path.normcase(self.prefix_dir))
         self.assertEqual(os.path.normcase(dumped["CWD"]), os.path.normcase(self.home_dir))
+
+    def test_gateway_notify_fast_path_and_mtime_cache(self):
+        received = []
+
+        class _MockGateway(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8")
+                received.append({
+                    "path": self.path,
+                    "token": self.headers.get("X-AGY-Token"),
+                    "body": json.loads(raw),
+                })
+                resp = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+            def log_message(self, format, *args):
+                pass
+
+        gw = HTTPServer(("127.0.0.1", 0), _MockGateway)
+        gw_port = gw.server_address[1]
+        t = threading.Thread(target=gw.serve_forever, daemon=True)
+        t.start()
+        try:
+            port_file = os.path.join(self.home_dir, "logs", "gateway.port")
+            token_file = os.path.join(self.home_dir, "logs", "gateway.token")
+            with open(port_file, "w", encoding="utf-8") as f:
+                f.write(f"{gw_port}\n")
+            with open(token_file, "w", encoding="utf-8") as f:
+                f.write("gw-tok-1\n")
+
+            special_title = 'Quotes "q" \\ slash \t tab'
+            special_body = 'Line1\nLine2\r\nEmoji 🚀 Unicode 日本語'
+            special_tag = 'tag_"special"_\\1'
+
+            with mock.patch.dict(os.environ, {"AGY_GATEWAY_PORT": "", "AGY_GATEWAY_TOKEN": ""}, clear=False), \
+                    mock.patch.object(executor.subprocess, "run") as mock_run:
+                self.assertTrue(executor.notify(special_title, special_body, tag=special_tag))
+                self.assertTrue(executor.notify("Second", "Cached", tag=None))
+                mock_run.assert_not_called()
+
+            self.assertEqual(len(received), 2)
+            self.assertEqual(received[0]["path"], "/gateway")
+            self.assertEqual(received[0]["token"], "gw-tok-1")
+            self.assertEqual(received[0]["body"], {
+                "command": "notify",
+                "payload": {
+                    "action": "post",
+                    "tag": special_tag,
+                    "id": 2001,
+                    "channel": "agy_alerts",
+                    "title": special_title,
+                    "message": special_body,
+                },
+            })
+            self.assertEqual(received[1]["body"]["payload"]["tag"], "agy_turn_done")
+
+            # Rotating the token file (size change) invalidates the cache immediately
+            with open(token_file, "w", encoding="utf-8") as f:
+                f.write("gw-tok-rotated-2\n")
+            with mock.patch.dict(os.environ, {"AGY_GATEWAY_PORT": "", "AGY_GATEWAY_TOKEN": ""}, clear=False), \
+                    mock.patch.object(executor.subprocess, "run") as mock_run:
+                self.assertTrue(executor.notify("Third", "Rotated"))
+                mock_run.assert_not_called()
+            self.assertEqual(received[2]["token"], "gw-tok-rotated-2")
+        finally:
+            gw.shutdown()
+            gw.server_close()
+
+    def test_gateway_notify_offline_falls_back_cleanly(self):
+        port_file = os.path.join(self.home_dir, "logs", "gateway.port")
+        token_file = os.path.join(self.home_dir, "logs", "gateway.token")
+        # Port 1 is almost certainly closed/refused on loopback
+        with open(port_file, "w", encoding="utf-8") as f:
+            f.write("1\n")
+        with open(token_file, "w", encoding="utf-8") as f:
+            f.write("dead-tok\n")
+
+        with mock.patch.dict(os.environ, {"AGY_GATEWAY_PORT": "", "AGY_GATEWAY_TOKEN": ""}, clear=False), \
+                mock.patch.object(executor.subprocess, "run", return_value=mock.Mock(returncode=0)) as mock_run:
+            self.assertTrue(executor.notify("Offline", "Fallback test", tag="t_off"))
+            self.assertEqual(mock_run.call_count, 1)
+            self.assertEqual(mock_run.call_args[0][0][1:], ["post", "-t", "Offline", "-m", "Fallback test", "--tag", "t_off"])
 
 
 if __name__ == "__main__":

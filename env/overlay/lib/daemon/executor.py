@@ -51,6 +51,14 @@ TASK_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="agy_worker
 RUNNING_JOBS = set()
 RUNNING_LOCK = threading.Lock()
 
+# Notification gateway fast-path constants matching env/overlay/bin/agy-notify
+GATEWAY_NOTIFY_TIMEOUT = 2
+GATEWAY_NOTIFY_ID = 2001
+GATEWAY_NOTIFY_CHANNEL = "agy_alerts"
+DEFAULT_NOTIFY_TAG = "agy_turn_done"
+_GATEWAY_CRED_CACHE = {}
+_GATEWAY_CRED_LOCK = threading.Lock()
+
 
 def get_core_state_path():
     return os.path.join(HOME, "logs", "core.state.json")
@@ -61,6 +69,111 @@ def _notify_bin():
     if os.path.isfile(candidate):
         return candidate
     return "agy-notify"
+
+
+def _load_gateway_creds():
+    """Return (port, token) from env or mtime-cached gateway.port/gateway.token."""
+    env_port = (os.environ.get("AGY_GATEWAY_PORT") or "").strip()
+    env_token = (os.environ.get("AGY_GATEWAY_TOKEN") or "").strip()
+    if env_port and env_token:
+        try:
+            port_num = int(env_port)
+            if 1 <= port_num <= 65535:
+                return port_num, env_token
+        except ValueError:
+            return None, ""
+
+    port_file = os.path.join(HOME, "logs", "gateway.port")
+    token_file = os.path.join(HOME, "logs", "gateway.token")
+    cache_key = (port_file, token_file)
+
+    try:
+        p_st = os.stat(port_file)
+        t_st = os.stat(token_file)
+    except OSError:
+        return None, ""
+
+    sig = (p_st.st_mtime_ns, p_st.st_size, t_st.st_mtime_ns, t_st.st_size)
+    with _GATEWAY_CRED_LOCK:
+        cached = _GATEWAY_CRED_CACHE.get(cache_key)
+        if cached and cached[0] == sig:
+            port_val, token_val = cached[1], cached[2]
+        else:
+            port_val, token_val = None, ""
+            try:
+                with open(port_file, "r", encoding="utf-8") as pf:
+                    raw_port = pf.read().strip()
+                with open(token_file, "r", encoding="utf-8") as tf:
+                    raw_token = tf.read().strip()
+                parsed_port = int(raw_port) if raw_port else 0
+                if 1 <= parsed_port <= 65535 and raw_token:
+                    port_val = parsed_port
+                    token_val = raw_token
+            except (OSError, ValueError):
+                port_val, token_val = None, ""
+            _GATEWAY_CRED_CACHE[cache_key] = (sig, port_val, token_val)
+
+    if env_port:
+        try:
+            parsed_env_port = int(env_port)
+            port_val = parsed_env_port if 1 <= parsed_env_port <= 65535 else None
+        except ValueError:
+            port_val = None
+    if env_token:
+        token_val = env_token
+
+    if not port_val or not token_val:
+        return None, ""
+    return port_val, token_val
+
+
+def _gateway_notify(action, title="", message="", tag=None, timeout=GATEWAY_NOTIFY_TIMEOUT):
+    """Post or cancel a notification directly via SystemGatewayServer over loopback HTTP."""
+    gw_port, gw_token = _load_gateway_creds()
+    if not gw_port or not gw_token:
+        return False
+
+    resolved_tag = str(tag) if tag else DEFAULT_NOTIFY_TAG
+    if action == "cancel":
+        payload = {
+            "command": "notify",
+            "payload": {
+                "action": "cancel",
+                "tag": resolved_tag,
+                "id": GATEWAY_NOTIFY_ID,
+            },
+        }
+    else:
+        payload = {
+            "command": "notify",
+            "payload": {
+                "action": "post",
+                "tag": resolved_tag,
+                "id": GATEWAY_NOTIFY_ID,
+                "channel": GATEWAY_NOTIFY_CHANNEL,
+                "title": str(title),
+                "message": str(message),
+            },
+        }
+
+    url = f"http://127.0.0.1:{gw_port}/gateway"
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "X-AGY-Token": gw_token,
+    }
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return False
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            if not raw:
+                return False
+            data = json.loads(raw)
+            return isinstance(data, dict) and data.get("ok") is True
+    except Exception:
+        return False
 
 
 def log(msg):
@@ -77,6 +190,8 @@ def log(msg):
 
 def notify(title, message, tag=None):
     log(f"Notification: {title} - {message}")
+    if _gateway_notify("post", title=title, message=message, tag=tag):
+        return True
     cmd = [_notify_bin(), "post", "-t", str(title), "-m", str(message)]
     if tag:
         cmd.extend(["--tag", str(tag)])

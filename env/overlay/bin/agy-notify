@@ -2,9 +2,11 @@
 # agy-notify - Post and manage clickable, Antigravity-branded Android notifications.
 set -e
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
-PREFIX="${PREFIX:-$(cd -- "$SCRIPT_DIR/.." 2>/dev/null && pwd)}"
-HOME_DIR="${HOME:-$(dirname "$PREFIX")}"
+if [ -z "${PREFIX:-}" ]; then
+    SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+    PREFIX="$(cd -- "$SCRIPT_DIR/.." 2>/dev/null && pwd)"
+fi
+HOME_DIR="${HOME:-${PREFIX%/*}}"
 RISH_BIN="$PREFIX/bin/rish"
 SHARE_DIR="$PREFIX/share/agy-notify-dex"
 DEX_SRC="$SHARE_DIR/agy_notify.jar"
@@ -92,8 +94,22 @@ run_shell() {
     fi
 }
 
+json_escape_into() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\t'/\\t}"
+    s="${s//$'\b'/\\b}"
+    s="${s//$'\f'/\\f}"
+    _JSON_ESC="$s"
+}
+
 json_escape() {
-    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\r/\\r/g' -e 's/\t/\\t/g' | awk 'NR>1{printf "\\n"}{printf "%s",$0}'
+    local _JSON_ESC
+    json_escape_into "$1"
+    printf '%s' "$_JSON_ESC"
 }
 
 gateway_notify() {
@@ -102,20 +118,31 @@ gateway_notify() {
     local token_file="$HOME_DIR/logs/gateway.token"
     local gw_port="${AGY_GATEWAY_PORT:-}"
     local gw_token="${AGY_GATEWAY_TOKEN:-}"
-    if [ -z "$gw_port" ] && [ -f "$port_file" ]; then
-        gw_port="$(tr -d '\r\n ' < "$port_file" 2>/dev/null || true)"
+    local _line
+    if [ -z "$gw_port" ] && [ -r "$port_file" ]; then
+        _line=""
+        IFS= read -r _line < "$port_file" 2>/dev/null || true
+        gw_port="${_line//[[:space:]]/}"
     fi
-    if [ -z "$gw_token" ] && [ -f "$token_file" ]; then
-        gw_token="$(tr -d '\r\n ' < "$token_file" 2>/dev/null || true)"
+    if [ -z "$gw_token" ] && [ -r "$token_file" ]; then
+        _line=""
+        IFS= read -r _line < "$token_file" 2>/dev/null || true
+        gw_token="${_line//[[:space:]]/}"
     fi
     [ -n "$gw_port" ] && [ -n "$gw_token" ] || return 1
     command -v curl >/dev/null 2>&1 || return 1
 
-    local payload
+    local _JSON_ESC esc_tag esc_title esc_body payload
+    json_escape_into "$tag"
+    esc_tag="$_JSON_ESC"
     if [ "$action" = "cancel" ]; then
-        payload="{\"command\":\"notify\",\"payload\":{\"action\":\"cancel\",\"tag\":\"$(json_escape "$tag")\",\"id\":2001}}"
+        payload="{\"command\":\"notify\",\"payload\":{\"action\":\"cancel\",\"tag\":\"${esc_tag}\",\"id\":2001}}"
     else
-        payload="{\"command\":\"notify\",\"payload\":{\"action\":\"post\",\"tag\":\"$(json_escape "$tag")\",\"id\":2001,\"channel\":\"agy_alerts\",\"title\":\"$(json_escape "$title")\",\"message\":\"$(json_escape "$body")\"}}"
+        json_escape_into "$title"
+        esc_title="$_JSON_ESC"
+        json_escape_into "$body"
+        esc_body="$_JSON_ESC"
+        payload="{\"command\":\"notify\",\"payload\":{\"action\":\"post\",\"tag\":\"${esc_tag}\",\"id\":2001,\"channel\":\"agy_alerts\",\"title\":\"${esc_title}\",\"message\":\"${esc_body}\"}}"
     fi
     local resp
     resp="$(curl -sS -m 2 -X POST "http://127.0.0.1:${gw_port}/gateway" \
