@@ -25,8 +25,12 @@ import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Lightweight embedded HTTP Server listening strictly on 127.0.0.1.
@@ -41,13 +45,17 @@ public final class SystemGatewayServer {
     public static final String TOKEN_HEADER = "X-AGY-Token";
     public static final String TOKEN_FILE_REL = "logs/gateway.token";
     private static final int CLIENT_SOCKET_TIMEOUT_MS = 30_000;
+    private static final int FAST_POOL_SIZE = 8;
+    private static final int POLL_POOL_SIZE = 16;
+    private static final int POLL_QUEUE_CAPACITY = 32;
     private static volatile int activePort = DEFAULT_PORT;
 
     private final Context context;
     private volatile int port;
     private final GatewayDispatcher dispatcher;
     private final LogRingBuffer logBuffer;
-    private final ExecutorService executor = Executors.newFixedThreadPool(8);
+    private final ExecutorService executor = Executors.newFixedThreadPool(FAST_POOL_SIZE);
+    private final ThreadPoolExecutor pollExecutor = createPollExecutor();
 
     private volatile boolean running = false;
     private volatile String authToken;
@@ -152,13 +160,30 @@ public final class SystemGatewayServer {
         } catch (Throwable ignored) {}
         dispatcher.releaseResources();
         executor.shutdownNow();
+        pollExecutor.shutdownNow();
         Log.i(TAG, "System Gateway stopped.");
     }
 
+    private static ThreadPoolExecutor createPollExecutor() {
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(
+                POLL_POOL_SIZE,
+                POLL_POOL_SIZE,
+                30L,
+                TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(POLL_QUEUE_CAPACITY),
+                new ThreadPoolExecutor.AbortPolicy());
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
+
     private void handleClient(Socket client) {
-        try (Socket sock = client;
-             InputStream in = sock.getInputStream();
-             OutputStream out = sock.getOutputStream()) {
+        Socket sock = client;
+        InputStream in = null;
+        OutputStream out = null;
+        boolean handedOff = false;
+        try {
+            in = sock.getInputStream();
+            out = sock.getOutputStream();
 
             // Read HTTP headers line by line from the raw stream
             String reqLine = readHeaderLine(in);
@@ -230,7 +255,11 @@ public final class SystemGatewayServer {
             } else if ("GET".equals(method) && path.startsWith("/gateway/approval")) {
                 String id = parseQueryParam(path, "id");
                 long waitMs = parseLongQueryParam(path, "wait_ms", 0L);
-                responseJson = ApprovalActionReceiver.poll(context, id, waitMs);
+                if (waitMs > 0L && id != null && !id.trim().isEmpty()) {
+                    handedOff = submitApprovalPoll(sock, in, out, id, waitMs);
+                    return;
+                }
+                responseJson = ApprovalActionReceiver.poll(context, id, 0L);
             } else if ("GET".equals(method) && path.startsWith("/gateway/voice/status")) {
                 responseJson = VoiceForegroundService.getStatusJson();
             } else if ("POST".equals(method) && path.startsWith("/gateway")) {
@@ -252,7 +281,20 @@ public final class SystemGatewayServer {
                 JSONObject req = !bodyStr.isEmpty() ? new JSONObject(bodyStr) : new JSONObject();
                 String cmd = req.optString("command", "");
                 JSONObject payload = req.optJSONObject("payload");
-                responseJson = dispatcher.dispatch(cmd, payload);
+                if ("approval_poll".equals(cmd)) {
+                    String id = payload != null ? payload.optString("id", "").trim() : "";
+                    if (id.isEmpty() && payload != null) {
+                        id = payload.optString("request_id", "").trim();
+                    }
+                    long waitMs = payload != null ? payload.optLong("wait_ms", 0L) : 0L;
+                    if (waitMs > 0L && !id.isEmpty()) {
+                        handedOff = submitApprovalPoll(sock, in, out, id, waitMs);
+                        return;
+                    }
+                    responseJson = ApprovalActionReceiver.poll(context, id, 0L);
+                } else {
+                    responseJson = dispatcher.dispatch(cmd, payload);
+                }
             } else {
                 statusCode = 404;
                 statusText = "Not Found";
@@ -263,7 +305,46 @@ public final class SystemGatewayServer {
             writeJsonResponse(out, statusCode, statusText, responseJson);
         } catch (Exception e) {
             Log.d(TAG, "client error: " + e.getMessage());
+        } finally {
+            if (!handedOff) {
+                closeQuietly(in);
+                closeQuietly(out);
+                closeQuietly(sock);
+            }
         }
+    }
+
+    private boolean submitApprovalPoll(Socket sock, InputStream in, OutputStream out, String id, long waitMs) throws IOException {
+        try {
+            pollExecutor.execute(() -> {
+                try {
+                    JSONObject resp = ApprovalActionReceiver.poll(context, id, waitMs);
+                    writeJsonResponse(out, 200, "OK", resp);
+                } catch (Exception e) {
+                    Log.d(TAG, "approval poll client error: " + e.getMessage());
+                } finally {
+                    closeQuietly(in);
+                    closeQuietly(out);
+                    closeQuietly(sock);
+                }
+            });
+            return true;
+        } catch (RejectedExecutionException ree) {
+            JSONObject err = new JSONObject();
+            try {
+                err.put("ok", false);
+                err.put("error", "approval poll pool exhausted");
+            } catch (Exception ignored) {}
+            writeJsonResponse(out, 503, "Service Unavailable", err);
+            return false;
+        }
+    }
+
+    private static void closeQuietly(java.io.Closeable closeable) {
+        if (closeable == null) return;
+        try {
+            closeable.close();
+        } catch (IOException ignored) {}
     }
 
     private static void writeJsonResponse(OutputStream out, int statusCode, String statusText, JSONObject body) throws IOException {

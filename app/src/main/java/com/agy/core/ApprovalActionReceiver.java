@@ -31,6 +31,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.HttpsURLConnection;
@@ -70,9 +75,14 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
     private static final long MAX_POLL_WAIT_MS = 25000L;
 
     private static final ConcurrentHashMap<String, ApprovalRecord> RECORDS = new ConcurrentHashMap<>();
-    private static final Object WAIT_LOCK = new Object();
+    private static final ConcurrentHashMap<String, Waiter> WAITERS = new ConcurrentHashMap<>();
     private static final Object FILE_LOCK = new Object();
     private static volatile boolean loadedFromDisk = false;
+
+    private static final class Waiter {
+        final CompletableFuture<ApprovalRecord> future = new CompletableFuture<>();
+        final AtomicInteger refs = new AtomicInteger(0);
+    }
 
     private static final class CoreEndpoint {
         final String baseUrl;
@@ -368,8 +378,9 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                 existing != null && existing.createdAt > 0L ? existing.createdAt : now,
                 now);
         RECORDS.put(cleanId, updated);
-        synchronized (WAIT_LOCK) {
-            WAIT_LOCK.notifyAll();
+        Waiter waiter = WAITERS.remove(cleanId);
+        if (waiter != null) {
+            waiter.future.complete(updated);
         }
         trimAndPersist(context);
         return updated;
@@ -399,23 +410,38 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
 
             ApprovalRecord rec = RECORDS.get(cleanId);
             if (clampedWait > 0L && (rec == null || !"decided".equals(rec.status))) {
-                synchronized (WAIT_LOCK) {
-                    while (true) {
-                        rec = RECORDS.get(cleanId);
-                        if (rec != null && "decided".equals(rec.status)) {
-                            break;
-                        }
+                final Waiter[] holder = new Waiter[1];
+                WAITERS.compute(cleanId, (k, existing) -> {
+                    Waiter w = existing != null ? existing : new Waiter();
+                    w.refs.incrementAndGet();
+                    holder[0] = w;
+                    return w;
+                });
+                final Waiter waiter = holder[0];
+                try {
+                    rec = RECORDS.get(cleanId);
+                    if (rec == null || !"decided".equals(rec.status)) {
                         long remaining = deadline - System.currentTimeMillis();
-                        if (remaining <= 0L) {
-                            break;
-                        }
-                        try {
-                            WAIT_LOCK.wait(Math.min(remaining, 500L));
-                        } catch (InterruptedException ie) {
-                            Thread.currentThread().interrupt();
-                            break;
+                        if (remaining > 0L) {
+                            try {
+                                rec = waiter.future.get(remaining, TimeUnit.MILLISECONDS);
+                            } catch (TimeoutException te) {
+                                rec = RECORDS.get(cleanId);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                rec = RECORDS.get(cleanId);
+                            } catch (ExecutionException ee) {
+                                rec = RECORDS.get(cleanId);
+                            }
                         }
                     }
+                } finally {
+                    WAITERS.computeIfPresent(cleanId, (k, existing) -> {
+                        if (existing != waiter) {
+                            return existing;
+                        }
+                        return existing.refs.decrementAndGet() <= 0 ? null : existing;
+                    });
                 }
             }
 
