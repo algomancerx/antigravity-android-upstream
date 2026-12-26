@@ -7,6 +7,7 @@ notification dispatch, logging, and workspace UI waking.
 import os
 import sys
 import ssl
+import copy
 import time
 import json
 import shlex
@@ -50,6 +51,8 @@ LOOPBACK_HOSTS = frozenset(("127.0.0.1", "localhost", "::1"))
 TASK_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="agy_worker")
 RUNNING_JOBS = set()
 RUNNING_LOCK = threading.Lock()
+TASKS_LOCK = threading.RLock()
+_TASKS_CACHE = {"path": None, "sig": None, "tasks": None}
 
 
 def get_core_state_path():
@@ -89,22 +92,58 @@ def notify(title, message, tag=None):
 
 
 def load_tasks():
-    if not os.path.isfile(TASKS_FILE):
-        return []
-    try:
-        with open(TASKS_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception as e:
-        log(f"Error loading tasks: {e}")
-        return []
+    with TASKS_LOCK:
+        try:
+            st = os.stat(TASKS_FILE)
+        except OSError:
+            _TASKS_CACHE["path"] = TASKS_FILE
+            _TASKS_CACHE["sig"] = None
+            _TASKS_CACHE["tasks"] = None
+            return []
+        sig = (st.st_mtime_ns, st.st_size)
+        if (
+            _TASKS_CACHE["path"] == TASKS_FILE
+            and _TASKS_CACHE["sig"] == sig
+            and _TASKS_CACHE["tasks"] is not None
+        ):
+            return copy.deepcopy(_TASKS_CACHE["tasks"])
+        try:
+            with open(TASKS_FILE, "r", encoding="utf-8") as f:
+                tasks = json.load(f)
+            _TASKS_CACHE["path"] = TASKS_FILE
+            _TASKS_CACHE["sig"] = sig
+            _TASKS_CACHE["tasks"] = copy.deepcopy(tasks)
+            return tasks
+        except Exception as e:
+            log(f"Error loading tasks: {e}")
+            return []
 
 
 def save_tasks(tasks):
-    os.makedirs(CONFIG_DIR, exist_ok=True)
-    tmp_path = TASKS_FILE + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(tasks, f, indent=2, ensure_ascii=False)
-    os.replace(tmp_path, TASKS_FILE)
+    with TASKS_LOCK:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        tmp_path = TASKS_FILE + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(tasks, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, TASKS_FILE)
+        try:
+            st = os.stat(TASKS_FILE)
+            _TASKS_CACHE["path"] = TASKS_FILE
+            _TASKS_CACHE["sig"] = (st.st_mtime_ns, st.st_size)
+            _TASKS_CACHE["tasks"] = copy.deepcopy(tasks)
+        except OSError:
+            _TASKS_CACHE["sig"] = None
+            _TASKS_CACHE["tasks"] = None
+
+
+def update_tasks(mutator):
+    """Atomically load, mutate, and conditionally persist tasks.json under TASKS_LOCK."""
+    with TASKS_LOCK:
+        tasks = load_tasks()
+        if mutator(tasks):
+            save_tasks(tasks)
+            return True
+        return False
 
 
 def wake_antigravity_app():
@@ -373,19 +412,21 @@ def _run_task_worker(task):
     if wake_app:
         wake_antigravity_app()
 
-    # Update execution metadata in task record
+    # Update execution metadata in task record atomically
     try:
-        all_tasks = load_tasks()
-        for t in all_tasks:
-            if t.get("id") == task_id:
-                t["last_run_status"] = "success" if success else "failed"
-                t["last_run_duration"] = duration
-                t["last_run_ts"] = time.time()
-                t["last_output"] = output[:1000]
-                if dispatched_cascade_id:
-                    t["last_cascade_id"] = dispatched_cascade_id
-                break
-        save_tasks(all_tasks)
+        def _record_completion(all_tasks):
+            for t in all_tasks:
+                if t.get("id") == task_id:
+                    t["last_run_status"] = "success" if success else "failed"
+                    t["last_run_duration"] = duration
+                    t["last_run_ts"] = time.time()
+                    t["last_output"] = output[:1000]
+                    if dispatched_cascade_id:
+                        t["last_cascade_id"] = dispatched_cascade_id
+                    return True
+            return False
+
+        update_tasks(_record_completion)
     except Exception as e:
         log(f"Error saving task completion status: {e}")
 

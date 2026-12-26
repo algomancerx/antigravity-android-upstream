@@ -21,10 +21,14 @@ from .executor import (
 )
 
 
+BATTERY_CAPACITY_PATH = "/sys/class/power_supply/battery/capacity"
+
+
 def check_github_repo(trigger_info, endpoint_type="pulls"):
     repo = trigger_info.get("repo")
     if not repo:
         return False
+    trigger_info["last_check_ts"] = time.time()
     token = os.environ.get("GITHUB_TOKEN") or trigger_info.get("token")
     url = f"https://api.github.com/repos/{repo}/{endpoint_type}?state=open"
     headers = {"User-Agent": "Antigravity-Daemon", "Accept": "application/vnd.github.v3+json"}
@@ -40,6 +44,8 @@ def check_github_repo(trigger_info, endpoint_type="pulls"):
         current_count = len(data)
         trigger_info[last_count_key] = current_count
         trigger_info["last_check_ts"] = time.time()
+        trigger_info["fail_count"] = 0
+        trigger_info.pop("next_check_ts", None)
 
         if last_count is not None and current_count > last_count:
             item = data[0] if data else {}
@@ -47,7 +53,14 @@ def check_github_repo(trigger_info, endpoint_type="pulls"):
             log(f"GitHub trigger fired for {repo} ({endpoint_type}): '{title}'")
             return True
     except Exception as e:
-        log(f"GitHub check error for {repo}: {e}")
+        fail_count = int(trigger_info.get("fail_count", 0)) + 1
+        base_interval = max(1, trigger_info.get("interval_sec", 180))
+        backoff = min(base_interval * (2 ** min(fail_count - 1, 5)), 3600)
+        fail_ts = time.time()
+        trigger_info["last_check_ts"] = fail_ts
+        trigger_info["fail_count"] = fail_count
+        trigger_info["next_check_ts"] = fail_ts + backoff
+        log(f"GitHub check error for {repo} (retry in {int(backoff)}s, failure #{fail_count}): {e}")
     return False
 
 
@@ -74,6 +87,12 @@ def check_battery_condition(trigger_info):
     target_level = trigger_info.get("below_level")
     if target_level is None:
         return False
+    try:
+        with open(BATTERY_CAPACITY_PATH, "r", encoding="utf-8") as f:
+            val = int(f.read().strip())
+            return val <= target_level
+    except (OSError, ValueError):
+        pass
     try:
         p = subprocess.run([RISH_BIN, "-c", "dumpsys battery"], stdout=subprocess.PIPE, text=True, timeout=5)
         for line in p.stdout.splitlines():
