@@ -15,8 +15,11 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -80,6 +83,7 @@ public final class GithubMcpInstaller {
 
     private static final byte[] RESOLV_TARGET = "/etc/resolv.conf".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
     private static final byte[] RESOLV_REPLACEMENT = "etc//resolv.conf".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+    private static final int RESOLV_SCAN_BUFFER_SIZE = 64 * 1024;
 
     private static File resolvStampFile(File binary) {
         return new File(binary.getParentFile(), "." + binary.getName() + ".resolv.stamp");
@@ -195,51 +199,74 @@ public final class GithubMcpInstaller {
             return false;
         }
         try {
-            byte[] data;
+            byte[] buf = new byte[RESOLV_SCAN_BUFFER_SIZE];
+            final int targetLen = RESOLV_TARGET.length;
+            final int overlap = targetLen - 1;
+            final byte firstByte = RESOLV_TARGET[0];
+            long filePos = 0L;
+            int carry = 0;
+            List<Long> matchOffsets = null;
             try (FileInputStream in = new FileInputStream(binary)) {
-                data = IoUtil.readAllBytes(in);
-            }
-            int count = 0;
-            for (int i = 0; i <= data.length - RESOLV_TARGET.length; i++) {
-                boolean match = true;
-                for (int j = 0; j < RESOLV_TARGET.length; j++) {
-                    if (data[i + j] != RESOLV_TARGET[j]) {
-                        match = false;
+                while (true) {
+                    int n = in.read(buf, carry, buf.length - carry);
+                    if (n < 0) {
                         break;
                     }
-                }
-                if (match) {
-                    System.arraycopy(RESOLV_REPLACEMENT, 0, data, i, RESOLV_REPLACEMENT.length);
-                    count++;
-                    i += RESOLV_TARGET.length - 1;
+                    int total = carry + n;
+                    if (total < targetLen) {
+                        carry = total;
+                        continue;
+                    }
+                    int searchLimit = total - targetLen;
+                    int i = 0;
+                    while (i <= searchLimit) {
+                        if (buf[i] == firstByte && matchesAt(buf, i, RESOLV_TARGET)) {
+                            if (matchOffsets == null) {
+                                matchOffsets = new ArrayList<>();
+                            }
+                            matchOffsets.add(filePos + i);
+                            i += targetLen;
+                        } else {
+                            i++;
+                        }
+                    }
+                    int keepFrom = Math.max(i, total - overlap);
+                    int nextCarry = total - keepFrom;
+                    if (nextCarry > 0) {
+                        System.arraycopy(buf, keepFrom, buf, 0, nextCarry);
+                    }
+                    filePos += keepFrom;
+                    carry = nextCarry;
                 }
             }
-            if (count == 0) {
+            if (matchOffsets == null) {
                 writeResolvStamp(binary, sig);
                 return false;
             }
-            File tmp = new File(binary.getParentFile(), "." + binary.getName() + ".resolv.tmp");
-            try (FileOutputStream out = new FileOutputStream(tmp)) {
-                out.write(data);
-                out.flush();
-                out.getFD().sync();
-            }
-            setExecutable(tmp);
-            if (!tmp.renameTo(binary)) {
-                if (!binary.delete() || !tmp.renameTo(binary)) {
-                    IoUtil.deleteQuietly(tmp);
-                    Log.w(TAG, "failed replacing patched binary at " + binary);
-                    return false;
+            try (RandomAccessFile raf = new RandomAccessFile(binary, "rw")) {
+                for (long offset : matchOffsets) {
+                    raf.seek(offset);
+                    raf.write(RESOLV_REPLACEMENT);
                 }
+                raf.getFD().sync();
             }
             setExecutable(binary);
             writeResolvStamp(binary, binarySignature(binary));
-            Log.i(TAG, "patched " + count + " /etc/resolv.conf reference(s) -> etc//resolv.conf in " + binary);
+            Log.i(TAG, "patched " + matchOffsets.size() + " /etc/resolv.conf reference(s) -> etc//resolv.conf in " + binary);
             return true;
         } catch (Exception e) {
             Log.w(TAG, "failed patching resolv.conf in " + binary + ": " + e.getMessage());
             return false;
         }
+    }
+
+    private static boolean matchesAt(byte[] buf, int offset, byte[] target) {
+        for (int j = 1; j < target.length; j++) {
+            if (buf[offset + j] != target[j]) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static String resolveLinuxArm64AssetUrl() throws Exception {
