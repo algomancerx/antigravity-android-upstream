@@ -30,7 +30,7 @@ ensure_dirs() { mkdir -p "$PKG_DB" "$PKG_CACHE" "$PKG_INDEX" "$PKG_ROOT/tmp"; }
 # Accepts file/dir paths as arguments, or list of file paths via stdin (newline
 # or null-separated). If no targets are provided or stdin is empty, scans $PREFIX.
 rewrite_prefix() {
-    local f esc pattern='/data/(data|user/[0-9]+)/[^/]*/files/usr'
+    local esc pattern='/data/(data|user/[0-9]+)/[^/]*/files/usr'
     # Escape sed-replacement metacharacters in $PREFIX (never expected, cheap).
     esc="$(printf '%s' "$PREFIX" | sed 's/[\\&@]/\\&/g')"
 
@@ -66,17 +66,13 @@ rewrite_prefix() {
     # 1. Process explicit regular files directly
     if [ "${#files[@]}" -gt 0 ]; then
         grep -IlZ -E -e "$pattern" -- "${files[@]}" 2>/dev/null \
-            | while IFS= read -r -d '' f; do
-                sed -i -E "s@$pattern@$esc@g" "$f" 2>/dev/null || true
-            done
+            | xargs -0 -r sed -i -E "s@$pattern@$esc@g" -- 2>/dev/null || true
     fi
 
     # 2. Process directories recursively
     if [ "${#dirs[@]}" -gt 0 ]; then
         grep -rIlZ -E -e "$pattern" -- "${dirs[@]}" 2>/dev/null \
-            | while IFS= read -r -d '' f; do
-                sed -i -E "s@$pattern@$esc@g" "$f" 2>/dev/null || true
-            done
+            | xargs -0 -r sed -i -E "s@$pattern@$esc@g" -- 2>/dev/null || true
     fi
 }
 

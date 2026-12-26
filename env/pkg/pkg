@@ -159,9 +159,10 @@ cmd_install() {
             fi
             already_installed+=("$name")
         else
-            local _e
+            local _e _p=""
             _index_lookup_into _e "$name"
-            [ -n "$_e" ] || [ -n "$(index_provider "$name")" ] \
+            [ -n "$_e" ] || _index_provider_into _p "$name"
+            [ -n "$_e" ] || [ -n "$_p" ] \
                 || die "E: Unable to locate package $name"
             to_install+=("$name")
         fi
@@ -303,19 +304,28 @@ cmd_remove() {
         esac
     done
     [ "${#pkgs[@]}" -ge 1 ] || die "remove: need package name(s)"
-    local name p dir
+    local name f
     for name in "${pkgs[@]}"; do
         if ! db_exists "$name"; then warn "Package '$name' is not installed, so not removed"; continue; fi
         printf 'Removing %s (%s) ...\n' "$name" "$(db_get "$name" version)"
-        db_files "$name" | while IFS= read -r p; do
-            [ -n "$p" ] || continue
-            rm -f "$PREFIX/$p"
-            dir="$(dirname "$p")"
-            while [ "$dir" != "." ] && [ -n "$dir" ]; do
-                rmdir "$PREFIX/$dir" 2>/dev/null || break
-                dir="$(dirname "$dir")"
-            done
-        done
+        f="$(db_files "$name")"
+        if [ -s "$f" ]; then
+            LC_ALL=C awk -v pfx="$PREFIX" '$0 != "" { print pfx "/" $0 }' "$f" \
+                | xargs -d '\n' -r rm -f -- 2>/dev/null || true
+            LC_ALL=C awk -v pfx="$PREFIX" '
+                $0 != "" {
+                    sub(/\/+$/, "", $0)
+                    while (match($0, /\/[^\/]+$/)) {
+                        $0 = substr($0, 1, RSTART - 1)
+                        if ($0 == "" || $0 == ".") break
+                        if (!seen[$0]++) print length($0) "\t" pfx "/" $0
+                    }
+                }
+            ' "$f" \
+                | LC_ALL=C sort -t$'\t' -k1,1nr \
+                | cut -f2- \
+                | xargs -d '\n' -r rmdir -- 2>/dev/null || true
+        fi
         db_remove "$name"
     done
 }

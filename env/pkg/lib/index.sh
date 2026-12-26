@@ -3,6 +3,7 @@
 # Requires PKG_LIB, PKG_INDEX, deb_gt (version.sh).
 
 declare -gA _PKG_IDX_CACHE=()
+declare -gA _PKG_PROV_CACHE=()
 
 # index_parse FILE -> TSV (see index.awk for columns)
 index_parse() { LC_ALL=C awk -f "$PKG_LIB/index.awk" "$1"; }
@@ -11,12 +12,14 @@ index_parse() { LC_ALL=C awk -f "$PKG_LIB/index.awk" "$1"; }
 index_rebuild() {
     [ -f "$1" ] || return 1
     _PKG_IDX_CACHE=()
+    _PKG_PROV_CACHE=()
     LC_ALL=C awk -f "$PKG_LIB/index.awk" "$1" > "${1%.Packages}.tsv"
 }
 
 index_rebuild_all() {
     local f
     _PKG_IDX_CACHE=()
+    _PKG_PROV_CACHE=()
     for f in "$PKG_INDEX"/repo.*.Packages; do
         [ -e "$f" ] || continue
         LC_ALL=C awk -f "$PKG_LIB/index.awk" "$f" > "${f%.Packages}.tsv"
@@ -79,26 +82,40 @@ index_lookup() {
     [ -n "$_res" ] && printf '%s\n' "$_res"
 }
 
-# index_provider NAME -> "repo.N<TAB>line" of a package whose Provides has NAME
-index_provider() {
-    local name="$1" f tsvs=()
+# _index_provider_into VARNAME NAME -- sets VARNAME to "repo.N<TAB>line" (cached)
+_index_provider_into() {
+    local _outvar="$1" name="$2" key="$PKG_INDEX:$2" res="" f tsvs=()
+    if [[ -v _PKG_PROV_CACHE["$key"] ]]; then
+        printf -v "$_outvar" '%s' "${_PKG_PROV_CACHE["$key"]}"
+        return 0
+    fi
     for f in "$PKG_INDEX"/repo.*.tsv; do
         [ -e "$f" ] && tsvs+=("$f")
     done
-    [ "${#tsvs[@]}" -gt 0 ] || return 0
-    LC_ALL=C awk -F'\t' -v n="$name" '{
-        c = split($7, a, ",")
-        for (i = 1; i <= c; i++) {
-            gsub(/ /, "", a[i])
-            if (a[i] == n) {
-                f = FILENAME
-                sub(/.*\//, "", f)
-                sub(/\.tsv$/, "", f)
-                print f "\t" $0
-                exit
+    if [ "${#tsvs[@]}" -gt 0 ]; then
+        res="$(LC_ALL=C awk -F'\t' -v n="$name" '{
+            c = split($7, a, ",")
+            for (i = 1; i <= c; i++) {
+                gsub(/ /, "", a[i])
+                if (a[i] == n) {
+                    f = FILENAME
+                    sub(/.*\//, "", f)
+                    sub(/\.tsv$/, "", f)
+                    print f "\t" $0
+                    exit
+                }
             }
-        }
-    }' "${tsvs[@]}"
+        }' "${tsvs[@]}")"
+    fi
+    _PKG_PROV_CACHE["$key"]="$res"
+    printf -v "$_outvar" '%s' "$res"
+}
+
+# index_provider NAME -> "repo.N<TAB>line" of a package whose Provides has NAME
+index_provider() {
+    local _res
+    _index_provider_into _res "$1"
+    [ -n "$_res" ] && printf '%s\n' "$_res"
 }
 
 # E1 compat

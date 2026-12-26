@@ -41,7 +41,7 @@ _choose_dep_into() {
         fi
         _index_lookup_into entry "$nm"
         if [ -z "$entry" ]; then
-            entry="$(index_provider "$nm")"
+            _index_provider_into entry "$nm"
         fi
         [ -n "$entry" ] || continue
         line="${entry#*"$tab"}"
@@ -74,7 +74,7 @@ resolve() {
         db_exists "$name" && continue
         _index_lookup_into entry "$name"
         if [ -z "$entry" ]; then
-            provider="$(index_provider "$name")"
+            _index_provider_into provider "$name"
             if [ -z "$provider" ]; then
                 warn "unknown package or provider: $name"
                 failed=1; break

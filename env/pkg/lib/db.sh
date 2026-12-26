@@ -29,19 +29,18 @@ db_put() {
 db_remove() { rm -f "$(db_meta "$1")" "$(db_files "$1")"; }
 
 db_list() {
-    local f base ver line
-    for f in "$PKG_DB"/*.meta; do
-        [ -e "$f" ] || continue
-        base="${f##*/}"
-        base="${base%.meta}"
-        ver=""
-        while IFS= read -r line || [ -n "$line" ]; do
-            case "$line" in
-                version=*) ver="${line#version=}"; break ;;
-            esac
-        done < "$f"
-        printf '%s %s\n' "$base" "$ver"
-    done
+    local metas=("$PKG_DB"/*.meta)
+    [ -e "${metas[0]}" ] || return 0
+    LC_ALL=C awk '
+        BEGINFILE {
+            base = FILENAME
+            sub(/.*\//, "", base)
+            sub(/\.meta$/, "", base)
+            ver = ""
+        }
+        /^version=/ && ver == "" { ver = substr($0, 9) }
+        ENDFILE { print base " " ver }
+    ' "${metas[@]}"
 }
 
 db_owner() {
@@ -59,15 +58,20 @@ db_sync_dpkg() {
         IFS= read -r saved < "$stamp" || true
         [ "$saved" = "$sig" ] && return 0
     fi
-    local pkg ver arch
-    while IFS=$'\t' read -r pkg ver arch; do
-        if [ -n "$pkg" ] && [ -n "$ver" ] && [ ! -f "$PKG_DB/$pkg.meta" ]; then
-            db_put "$pkg" "$ver" "${arch:-aarch64}" </dev/null
-        fi
-    done < <(LC_ALL=C awk '
-        function flush() {
+    LC_ALL=C awk -v db="$PKG_DB" '
+        function flush(    mf, ff, _line) {
             if (inst && pkg != "" && ver != "") {
-                print pkg "\t" ver "\t" (arch != "" ? arch : "aarch64")
+                mf = db "/" pkg ".meta"
+                if ((getline _line < mf) >= 0) {
+                    close(mf)
+                } else {
+                    close(mf)
+                    ff = db "/" pkg ".files"
+                    printf "name=%s\nversion=%s\narch=%s\n", pkg, ver, (arch != "" ? arch : "aarch64") > mf
+                    close(mf)
+                    printf "" > ff
+                    close(ff)
+                }
             }
             pkg = ""; ver = ""; arch = ""; inst = 0
         }
@@ -77,6 +81,6 @@ db_sync_dpkg() {
         /^Status:.*installed[ \r\t]*$/ { inst = 1; next }
         /^$/ { flush(); next }
         END { flush() }
-    ' "$status")
+    ' "$status"
     [ -n "$sig" ] && printf '%s\n' "$sig" > "$stamp"
 }
