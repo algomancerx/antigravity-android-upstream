@@ -21,6 +21,11 @@ public final class SensitiveDataRedactor {
     private static final Pattern BEARER = Pattern.compile(
             "(?i)(\\bBearer\\s+)[A-Za-z0-9._~+/-]+=*");
 
+    private static final int FLAG_URL = 1;
+    private static final int FLAG_SECRET = 2;
+    private static final int FLAG_HEADER = 4;
+    private static final int FLAG_BEARER = 8;
+
     private SensitiveDataRedactor() {
     }
 
@@ -53,14 +58,137 @@ public final class SensitiveDataRedactor {
         if (line == null || line.isEmpty()) {
             return line;
         }
-        Matcher urls = URL.matcher(line);
-        StringBuffer output = new StringBuffer();
-        while (urls.find()) {
-            urls.appendReplacement(output, Matcher.quoteReplacement(safeUrl(urls.group())));
+        int flags = scanMarkers(line);
+        if (flags == 0) {
+            return line;
         }
-        urls.appendTail(output);
-        String redacted = SECRET_FIELD.matcher(output.toString()).replaceAll("$1<redacted>");
-        redacted = SENSITIVE_HEADER.matcher(redacted).replaceAll("$1<redacted>");
-        return BEARER.matcher(redacted).replaceAll("$1<redacted>");
+        String redacted = line;
+        if ((flags & FLAG_URL) != 0) {
+            Matcher urls = URL.matcher(redacted);
+            if (urls.find()) {
+                StringBuffer output = new StringBuffer(redacted.length());
+                do {
+                    urls.appendReplacement(output, Matcher.quoteReplacement(safeUrl(urls.group())));
+                } while (urls.find());
+                urls.appendTail(output);
+                redacted = output.toString();
+            }
+        }
+        if ((flags & FLAG_SECRET) != 0) {
+            Matcher m = SECRET_FIELD.matcher(redacted);
+            if (m.find()) {
+                redacted = m.replaceAll("$1<redacted>");
+            }
+        }
+        if ((flags & FLAG_HEADER) != 0) {
+            Matcher m = SENSITIVE_HEADER.matcher(redacted);
+            if (m.find()) {
+                redacted = m.replaceAll("$1<redacted>");
+            }
+        }
+        if ((flags & FLAG_BEARER) != 0) {
+            Matcher m = BEARER.matcher(redacted);
+            if (m.find()) {
+                redacted = m.replaceAll("$1<redacted>");
+            }
+        }
+        return redacted;
+    }
+
+    /**
+     * Single-pass, zero-allocation marker scan. Returns a bitmask of which regexes could possibly
+     * match {@code s} (0 means none can match and all regexes may be safely skipped).
+     */
+    private static int scanMarkers(String s) {
+        int len = s.length();
+        int flags = 0;
+        boolean hasAssign = false;
+        boolean maybeSecret = false;
+        boolean maybeHeader = false;
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(i);
+            if (c >= 'A' && c <= 'Z') {
+                c = (char) (c + 32);
+            }
+            switch (c) {
+                case ':':
+                    hasAssign = true;
+                    if ((flags & FLAG_URL) == 0 && i + 2 < len
+                            && s.charAt(i + 1) == '/' && s.charAt(i + 2) == '/') {
+                        flags |= FLAG_URL;
+                    }
+                    break;
+                case '=':
+                    hasAssign = true;
+                    break;
+                case 't':
+                    if (!maybeSecret && startsWithAsciiIgnoreCase(s, i, "token")) {
+                        maybeSecret = true;
+                    }
+                    break;
+                case 's':
+                    if (!maybeSecret && (startsWithAsciiIgnoreCase(s, i, "secret")
+                            || startsWithAsciiIgnoreCase(s, i, "state"))) {
+                        maybeSecret = true;
+                    }
+                    break;
+                case 'c':
+                    if (!maybeSecret && startsWithAsciiIgnoreCase(s, i, "code")) {
+                        maybeSecret = true;
+                    }
+                    if (!maybeHeader && startsWithAsciiIgnoreCase(s, i, "cookie")) {
+                        maybeHeader = true;
+                    }
+                    break;
+                case 'p':
+                    if (!maybeSecret && startsWithAsciiIgnoreCase(s, i, "pass")) {
+                        maybeSecret = true;
+                    }
+                    break;
+                case 'k':
+                    if (!maybeSecret && startsWithAsciiIgnoreCase(s, i, "key")) {
+                        maybeSecret = true;
+                    }
+                    break;
+                case 'a':
+                    if (!maybeHeader && startsWithAsciiIgnoreCase(s, i, "authorization")) {
+                        maybeHeader = true;
+                    }
+                    break;
+                case 'b':
+                    if ((flags & FLAG_BEARER) == 0 && startsWithAsciiIgnoreCase(s, i, "bearer")) {
+                        flags |= FLAG_BEARER;
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+        if (hasAssign) {
+            if (maybeSecret) {
+                flags |= FLAG_SECRET;
+            }
+            if (maybeHeader) {
+                flags |= FLAG_HEADER;
+            }
+        }
+        return flags;
+    }
+
+    private static boolean startsWithAsciiIgnoreCase(String s, int offset, String lowerNeedle) {
+        int nLen = lowerNeedle.length();
+        if (offset + nLen > s.length()) {
+            return false;
+        }
+        for (int j = 1; j < nLen; j++) {
+            char c = s.charAt(offset + j);
+            if (c >= 'A' && c <= 'Z') {
+                c = (char) (c + 32);
+            }
+            if (c != lowerNeedle.charAt(j)) {
+                return false;
+            }
+        }
+        return true;
     }
 }

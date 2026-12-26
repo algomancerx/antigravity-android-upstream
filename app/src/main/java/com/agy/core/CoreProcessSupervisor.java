@@ -2,7 +2,6 @@ package com.agy.core;
 
 import android.content.Context;
 import android.system.Os;
-import android.text.TextUtils;
 import android.util.Log;
 
 import com.agy.gateway.SystemGatewayServer;
@@ -20,6 +19,7 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStreamReader;
+import java.io.RandomAccessFile;
 import java.io.Writer;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
@@ -239,10 +239,10 @@ public final class CoreProcessSupervisor {
                 if (logBuffer != null) {
                     logBuffer.appendLine(safeLine);
                 }
-                CoreLogWriter.writeLine(log, safeLine);
+                CoreLogWriter.writeRedactedLine(log, safeLine);
                 openUrlWatcher.handleStreamLine(line);
                 if (coreEventWatcher != null) {
-                    coreEventWatcher.handleStreamLine(line);
+                    coreEventWatcher.handleSafeStreamLine(safeLine);
                 }
             }
         } catch (Exception e) {
@@ -363,22 +363,76 @@ public final class CoreProcessSupervisor {
         CoreLauncher.killOrphanCoreProcesses();
     }
 
+    private static final long LOG_TAIL_MAX_BYTES = 64L * 1024L;
+
     private static String getLastLinesFromLog(java.io.File filesDir, int maxLines) {
+        if (maxLines <= 0) {
+            return "";
+        }
         java.io.File logFile = new java.io.File(filesDir, "logs/core.log");
         if (!logFile.isFile()) {
             return "";
         }
-        java.util.List<String> lines = new java.util.ArrayList<>();
-        try (BufferedReader br = new BufferedReader(new java.io.FileReader(logFile))) {
-            String l;
-            while ((l = br.readLine()) != null) {
-                lines.add(SensitiveDataRedactor.redactLine(l));
-                if (lines.size() > maxLines) {
-                    lines.remove(0);
+        byte[] buf;
+        int offset = 0;
+        try (RandomAccessFile raf = new RandomAccessFile(logFile, "r")) {
+            long len = raf.length();
+            if (len <= 0L) {
+                return "";
+            }
+            long start = Math.max(0L, len - LOG_TAIL_MAX_BYTES);
+            int toRead = (int) (len - start);
+            buf = new byte[toRead];
+            raf.seek(start);
+            raf.readFully(buf, 0, toRead);
+            if (start > 0L) {
+                // Skip partial first line and align to a UTF-8 line boundary after '\n'.
+                int nl = -1;
+                for (int i = 0; i < toRead; i++) {
+                    if (buf[i] == '\n') {
+                        nl = i;
+                        break;
+                    }
+                }
+                if (nl >= 0) {
+                    offset = nl + 1;
+                } else {
+                    while (offset < toRead && (buf[offset] & 0xC0) == 0x80) {
+                        offset++;
+                    }
                 }
             }
         } catch (Exception ignored) {
+            return "";
         }
-        return TextUtils.join("\n", lines);
+        if (offset >= buf.length) {
+            return "";
+        }
+        // Trim trailing CR/LF so a final newline does not produce a spurious empty line.
+        int end = buf.length;
+        if (end > offset && buf[end - 1] == '\n') {
+            end--;
+            if (end > offset && buf[end - 1] == '\r') {
+                end--;
+            }
+        }
+        if (end <= offset) {
+            return "";
+        }
+        String tail = new String(buf, offset, end - offset, StandardCharsets.UTF_8);
+        String[] split = tail.split("\n", -1);
+        int from = Math.max(0, split.length - maxLines);
+        StringBuilder out = new StringBuilder();
+        for (int i = from; i < split.length; i++) {
+            String l = split[i];
+            if (!l.isEmpty() && l.charAt(l.length() - 1) == '\r') {
+                l = l.substring(0, l.length() - 1);
+            }
+            if (i > from) {
+                out.append('\n');
+            }
+            out.append(SensitiveDataRedactor.redactLine(l));
+        }
+        return out.toString();
     }
 }

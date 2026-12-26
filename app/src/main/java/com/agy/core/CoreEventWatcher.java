@@ -12,7 +12,6 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
-import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -73,27 +72,34 @@ public final class CoreEventWatcher {
         if (rawLine == null || rawLine.isEmpty()) {
             return;
         }
+        handleSafeStreamLine(SensitiveDataRedactor.redactLine(rawLine));
+    }
+
+    /** Inspects an already-redacted line from core stdout/stderr without re-running redaction. */
+    public void handleSafeStreamLine(String redactedLine) {
+        if (redactedLine == null || redactedLine.isEmpty()) {
+            return;
+        }
         try {
-            String safeLine = SensitiveDataRedactor.redactLine(rawLine).trim();
+            String safeLine = redactedLine.trim();
             if (safeLine.isEmpty()) {
                 return;
             }
-            String lower = safeLine.toLowerCase(Locale.US);
 
             // 1. Fatal errors (highest priority)
             // Ignore benign liblse_compat startup banners ("INIT: installing kernel SIGILL handler",
             // "SUCCESS: SIGILL handler active in Linux kernel", etc.)
-            boolean isBenignLseBanner = lower.contains("[lse_compat]")
-                    && (lower.contains("init:")
-                    || lower.contains("success:")
-                    || lower.contains("installing kernel sigill handler")
-                    || lower.contains("sigill handler active")
-                    || lower.contains("active in linux kernel"));
+            boolean isBenignLseBanner = containsIgnoreCase(safeLine, "[lse_compat]")
+                    && (containsIgnoreCase(safeLine, "init:")
+                    || containsIgnoreCase(safeLine, "success:")
+                    || containsIgnoreCase(safeLine, "installing kernel sigill handler")
+                    || containsIgnoreCase(safeLine, "sigill handler active")
+                    || containsIgnoreCase(safeLine, "active in linux kernel"));
             if (!isBenignLseBanner
-                    && (lower.contains("panic:")
-                    || lower.contains("fatal error:")
-                    || lower.contains("sigsegv")
-                    || lower.contains("sigill"))) {
+                    && (containsIgnoreCase(safeLine, "panic:")
+                    || containsIgnoreCase(safeLine, "fatal error:")
+                    || containsIgnoreCase(safeLine, "sigsegv")
+                    || containsIgnoreCase(safeLine, "sigill"))) {
                 handleFatalError(safeLine);
                 return;
             }
@@ -144,7 +150,7 @@ public final class CoreEventWatcher {
             boolean explicitDone = safeLine.contains("[task:done]")
                     || safeLine.contains("Task completed")
                     || safeLine.contains("[cascade:done]")
-                    || lower.contains("cascade completed");
+                    || containsIgnoreCase(safeLine, "cascade completed");
             boolean idleAfterRun = sawTaskOrCascadeActive
                     && safeLine.contains("CASCADE_RUN_STATUS_IDLE");
             if (explicitDone || idleAfterRun) {
@@ -468,6 +474,38 @@ public final class CoreEventWatcher {
             }
         }
         return line.trim();
+    }
+
+    private static boolean containsIgnoreCase(String haystack, String lowerNeedle) {
+        int nLen = lowerNeedle.length();
+        int max = haystack.length() - nLen;
+        if (nLen == 0) {
+            return true;
+        }
+        char first = lowerNeedle.charAt(0);
+        for (int i = 0; i <= max; i++) {
+            char c = haystack.charAt(i);
+            if (c >= 'A' && c <= 'Z') {
+                c = (char) (c + 32);
+            }
+            if (c == first) {
+                int j = 1;
+                while (j < nLen) {
+                    char hc = haystack.charAt(i + j);
+                    if (hc >= 'A' && hc <= 'Z') {
+                        hc = (char) (hc + 32);
+                    }
+                    if (hc != lowerNeedle.charAt(j)) {
+                        break;
+                    }
+                    j++;
+                }
+                if (j == nLen) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static String truncate(String s, int maxChars) {

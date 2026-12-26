@@ -25,6 +25,9 @@ public final class OpenUrlWatcher {
     private static final String TAG = "OpenUrlWatcher";
     private static final Pattern URL_PATTERN =
             Pattern.compile("https?://[\\w\\-\\.\\~:\\?\\#\\[\\]\\@\\!\\$\\&\\'\\(\\)\\*\\+,;=%/]+");
+    private static final String[] OPEN_URL_PREFIXES = {
+            "AGY_OPEN_URL=", "ANTIGRAVITY_OPEN_URL:", "ANTIGRAVITY_OPEN_URL="
+    };
 
     private final Context appContext;
     private final OAuthManager oauth = new OAuthManager();
@@ -81,7 +84,7 @@ public final class OpenUrlWatcher {
         if (line == null) {
             return;
         }
-        for (String prefix : new String[]{"AGY_OPEN_URL=", "ANTIGRAVITY_OPEN_URL:", "ANTIGRAVITY_OPEN_URL="}) {
+        for (String prefix : OPEN_URL_PREFIXES) {
             int at = line.indexOf(prefix);
             if (at >= 0) {
                 String url = line.substring(at + prefix.length()).trim();
