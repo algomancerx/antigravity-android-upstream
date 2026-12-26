@@ -2,7 +2,6 @@ package com.agy.log;
 
 import org.json.JSONArray;
 import java.util.ArrayList;
-import java.util.LinkedList;
 import java.util.List;
 
 /**
@@ -12,7 +11,9 @@ public final class CommandHistory {
 
     public static final int DEFAULT_CAPACITY = 100;
     private final int capacity;
-    private final LinkedList<CommandRecord> history = new LinkedList<>();
+    private final CommandRecord[] history;
+    private int head = 0;
+    private int size = 0;
 
     public CommandHistory() {
         this(DEFAULT_CAPACITY);
@@ -20,31 +21,55 @@ public final class CommandHistory {
 
     public CommandHistory(int capacity) {
         this.capacity = Math.max(10, capacity);
+        this.history = new CommandRecord[this.capacity];
     }
 
     public synchronized void record(CommandRecord record) {
         if (record == null) return;
-        if (history.size() >= capacity) {
-            history.removeFirst();
+        if (size < capacity) {
+            int writeIndex = head + size;
+            if (writeIndex >= capacity) {
+                writeIndex -= capacity;
+            }
+            history[writeIndex] = record;
+            size++;
+        } else {
+            history[head] = record;
+            head++;
+            if (head == capacity) {
+                head = 0;
+            }
         }
-        history.addLast(record);
     }
 
     public synchronized List<CommandRecord> getRecent(int maxCount) {
-        int count = Math.min(Math.max(1, maxCount), history.size());
-        int start = history.size() - count;
+        int count = Math.min(Math.max(1, maxCount), size);
         List<CommandRecord> list = new ArrayList<>(count);
-        for (int i = start; i < history.size(); i++) {
-            list.add(history.get(i));
+        int idx = head + (size - count);
+        if (idx >= capacity) {
+            idx -= capacity;
+        }
+        for (int i = 0; i < count; i++) {
+            list.add(history[idx]);
+            idx++;
+            if (idx == capacity) {
+                idx = 0;
+            }
         }
         return list;
     }
 
     public synchronized CommandRecord getById(String id) {
         if (id == null) return null;
-        for (CommandRecord r : history) {
+        int idx = head;
+        for (int i = 0; i < size; i++) {
+            CommandRecord r = history[idx];
             if (id.equals(r.id)) {
                 return r;
+            }
+            idx++;
+            if (idx == capacity) {
+                idx = 0;
             }
         }
         return null;

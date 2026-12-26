@@ -5,7 +5,6 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
-import java.util.LinkedList;
 import java.util.List;
 
 /**
@@ -42,7 +41,9 @@ public final class LogRingBuffer {
     }
 
     private final int capacity;
-    private final LinkedList<LogEntry> buffer = new LinkedList<>();
+    private final LogEntry[] buffer;
+    private int head = 0;
+    private int size = 0;
 
     public LogRingBuffer() {
         this(DEFAULT_CAPACITY);
@@ -50,13 +51,25 @@ public final class LogRingBuffer {
 
     public LogRingBuffer(int capacity) {
         this.capacity = Math.max(50, capacity);
+        this.buffer = new LogEntry[this.capacity];
     }
 
     public synchronized void append(String channel, String level, String text) {
-        if (buffer.size() >= capacity) {
-            buffer.removeFirst();
+        LogEntry entry = new LogEntry(System.currentTimeMillis(), channel, level, text);
+        if (size < capacity) {
+            int writeIndex = head + size;
+            if (writeIndex >= capacity) {
+                writeIndex -= capacity;
+            }
+            buffer[writeIndex] = entry;
+            size++;
+        } else {
+            buffer[head] = entry;
+            head++;
+            if (head == capacity) {
+                head = 0;
+            }
         }
-        buffer.addLast(new LogEntry(System.currentTimeMillis(), channel, level, text));
     }
 
     public synchronized void appendLine(String line) {
@@ -76,20 +89,33 @@ public final class LogRingBuffer {
     }
 
     public synchronized List<LogEntry> getRecent(int maxCount) {
-        int count = Math.min(Math.max(1, maxCount), buffer.size());
-        int start = buffer.size() - count;
+        int count = Math.min(Math.max(1, maxCount), size);
         List<LogEntry> result = new ArrayList<>(count);
-        for (int i = start; i < buffer.size(); i++) {
-            result.add(buffer.get(i));
+        int idx = head + (size - count);
+        if (idx >= capacity) {
+            idx -= capacity;
+        }
+        for (int i = 0; i < count; i++) {
+            result.add(buffer[idx]);
+            idx++;
+            if (idx == capacity) {
+                idx = 0;
+            }
         }
         return result;
     }
 
     public synchronized List<LogEntry> getSince(long sinceTimestamp) {
         List<LogEntry> result = new ArrayList<>();
-        for (LogEntry entry : buffer) {
+        int idx = head;
+        for (int i = 0; i < size; i++) {
+            LogEntry entry = buffer[idx];
             if (entry.timestamp > sinceTimestamp) {
                 result.add(entry);
+            }
+            idx++;
+            if (idx == capacity) {
+                idx = 0;
             }
         }
         return result;
