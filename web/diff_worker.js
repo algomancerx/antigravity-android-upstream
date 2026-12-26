@@ -224,122 +224,192 @@ function computeDiffArrays(oldArr, newArr, ignoreWhitespace) {
 function myersDiff(oldArr, newArr) {
   const M = oldArr.length;
   const N = newArr.length;
-  const MAX = M + N;
-  const V = new Int32Array(2 * MAX + 1);
-  const history = [];
+  const changes = [];
 
-  V[MAX + 1] = 0;
+  if (M === 0 && N === 0) {
+    return changes;
+  }
+  if (M === 0) {
+    changes.push({type: 'add', startNew: 0, count: N});
+    return changes;
+  }
+  if (N === 0) {
+    changes.push({type: 'remove', startOld: 0, count: M});
+    return changes;
+  }
 
-  for (let d = 0; d <= MAX; d++) {
-    history.push(new Int32Array(V));
+  // Two reusable frontier buffers for linear-space divide-and-conquer (O(M+N) space).
+  const maxD = Math.ceil((M + N) / 2) + 1;
+  const offset = maxD + 1;
+  const vf = new Int32Array(2 * offset + 1);
+  const vb = new Int32Array(2 * offset + 1);
 
+  myersConquer(oldArr, newArr, 0, M, 0, N, vf, vb, offset, changes);
+  return changes;
+}
+
+function appendChange(changes, type, startOld, startNew, count) {
+  if (count <= 0) return;
+  const last = changes.length > 0 ? changes[changes.length - 1] : null;
+  if (last && last.type === type) {
+    if (type === 'common' &&
+        last.startOld + last.count === startOld &&
+        last.startNew + last.count === startNew) {
+      last.count += count;
+      return;
+    }
+    if (type === 'add' && last.startNew + last.count === startNew) {
+      last.count += count;
+      return;
+    }
+    if (type === 'remove' && last.startOld + last.count === startOld) {
+      last.count += count;
+      return;
+    }
+  }
+  if (type === 'common') {
+    changes.push({type: 'common', startOld, startNew, count});
+  } else if (type === 'add') {
+    changes.push({type: 'add', startNew, count});
+  } else {
+    changes.push({type: 'remove', startOld, count});
+  }
+}
+
+function findMiddleSnake(oldArr, newArr, oldStart, oldEnd, newStart, newEnd, vf, vb, offset) {
+  const M = oldEnd - oldStart;
+  const N = newEnd - newStart;
+  const delta = M - N;
+  const odd = (delta & 1) !== 0;
+  const maxD = Math.ceil((M + N) / 2);
+
+  vf[offset + 1] = 0;
+  vb[offset + 1] = 0;
+
+  for (let d = 0; d <= maxD; d++) {
+    // Forward pass (from (0, 0) toward (M, N))
     for (let k = -d; k <= d; k += 2) {
-      const index = k + MAX;
+      const idx = k + offset;
       let x;
-      if (k === -d || (k !== d && V[index - 1] < V[index + 1])) {
-        x = V[index + 1];
+      if (k === -d || (k !== d && vf[idx - 1] < vf[idx + 1])) {
+        x = vf[idx + 1];
       } else {
-        x = V[index - 1] + 1;
+        x = vf[idx - 1] + 1;
       }
       let y = x - k;
+      const startX = x;
+      const startY = y;
 
-      while (x < M && y < N && oldArr[x] === newArr[y]) {
+      while (x < M && y < N && oldArr[oldStart + x] === newArr[newStart + y]) {
         x++;
         y++;
       }
 
-      V[index] = x;
+      vf[idx] = x;
 
-      if (x >= M && y >= N) {
-        return backtrack(history, M, N, MAX);
+      if (odd) {
+        const c = delta - k;
+        if (c >= -(d - 1) && c <= d - 1 && x + vb[c + offset] >= M) {
+          return {
+            startOld: oldStart + startX,
+            startNew: newStart + startY,
+            endOld: oldStart + x,
+            endNew: newStart + y,
+          };
+        }
       }
     }
-  }
-  return [];
-}
 
-function backtrack(history, M, N, MAX) {
-  const changes = [];
-  let x = M;
-  let y = N;
-
-  for (let d = history.length - 1; d >= 0; d--) {
-    const V = history[d];
-    const k = x - y;
-    const index = k + MAX;
-
-    let prevK;
-    if (k === -d || (k !== d && V[index - 1] < V[index + 1])) {
-      prevK = k + 1;
-    } else {
-      prevK = k - 1;
-    }
-
-    const prevX = V[prevK + MAX];
-    const prevY = prevX - prevK;
-
-    let midX, midY;
-    let type;
-
-    if (k === -d || (k !== d && V[index - 1] < V[index + 1])) {
-      midX = prevX;
-      midY = prevY + 1;
-      type = 'add';
-    } else {
-      midX = prevX + 1;
-      midY = prevY;
-      type = 'remove';
-    }
-
-    const commonLength = x - midX;
-    if (commonLength > 0) {
-      changes.push({
-        type: 'common',
-        startOld: midX,
-        startNew: midY,
-        count: commonLength
-      });
-    }
-
-    if (d > 0) {
-      if (type === 'add') {
-        changes.push({type: 'add', startNew: prevY, count: 1});
+    // Reverse pass (from (M, N) toward (0, 0))
+    for (let c = -d; c <= d; c += 2) {
+      const idx = c + offset;
+      let xRev;
+      if (c === -d || (c !== d && vb[idx - 1] < vb[idx + 1])) {
+        xRev = vb[idx + 1];
       } else {
-        changes.push({type: 'remove', startOld: prevX, count: 1});
+        xRev = vb[idx - 1] + 1;
+      }
+      let yRev = xRev - c;
+      const startXRev = xRev;
+      const startYRev = yRev;
+
+      while (xRev < M && yRev < N &&
+             oldArr[oldStart + M - 1 - xRev] === newArr[newStart + N - 1 - yRev]) {
+        xRev++;
+        yRev++;
+      }
+
+      vb[idx] = xRev;
+
+      if (!odd) {
+        const k = delta - c;
+        if (k >= -d && k <= d && vf[k + offset] + xRev >= M) {
+          return {
+            startOld: oldStart + M - xRev,
+            startNew: newStart + N - yRev,
+            endOld: oldStart + M - startXRev,
+            endNew: newStart + N - startYRev,
+          };
+        }
       }
     }
-
-    x = prevX;
-    y = prevY;
   }
 
-  changes.reverse();
-  return groupReversedChanges(changes);
+  // Unreachable for valid inputs; fallback split at start
+  return {
+    startOld: oldStart,
+    startNew: newStart,
+    endOld: oldStart,
+    endNew: newStart,
+  };
 }
 
-function groupReversedChanges(changes) {
-  if (changes.length === 0) return [];
-  const grouped = [];
-  let current = changes[0];
-
-  for (let i = 1; i < changes.length; i++) {
-    const c = changes[i];
-    if (c.type === current.type &&
-        ((c.type === 'common' &&
-          c.startOld === current.startOld + current.count &&
-          c.startNew === current.startNew + current.count) ||
-         (c.type === 'add' &&
-          c.startNew === current.startNew + current.count) ||
-         (c.type === 'remove' &&
-          c.startOld === current.startOld + current.count))) {
-      current.count += c.count;
-    } else {
-      grouped.push(current);
-      current = c;
-    }
+function myersConquer(oldArr, newArr, oldStart, oldEnd, newStart, newEnd, vf, vb, offset, changes) {
+  // Trim common prefix
+  let prefixLen = 0;
+  while (oldStart + prefixLen < oldEnd &&
+         newStart + prefixLen < newEnd &&
+         oldArr[oldStart + prefixLen] === newArr[newStart + prefixLen]) {
+    prefixLen++;
   }
-  grouped.push(current);
-  return grouped;
+  if (prefixLen > 0) {
+    appendChange(changes, 'common', oldStart, newStart, prefixLen);
+    oldStart += prefixLen;
+    newStart += prefixLen;
+  }
+
+  // Trim common suffix
+  let suffixLen = 0;
+  while (oldEnd - suffixLen > oldStart &&
+         newEnd - suffixLen > newStart &&
+         oldArr[oldEnd - 1 - suffixLen] === newArr[newEnd - 1 - suffixLen]) {
+    suffixLen++;
+  }
+  if (suffixLen > 0) {
+    oldEnd -= suffixLen;
+    newEnd -= suffixLen;
+  }
+
+  const M = oldEnd - oldStart;
+  const N = newEnd - newStart;
+
+  if (M === 0 && N > 0) {
+    appendChange(changes, 'add', oldStart, newStart, N);
+  } else if (N === 0 && M > 0) {
+    appendChange(changes, 'remove', oldStart, newStart, M);
+  } else if (M > 0 && N > 0) {
+    const snake = findMiddleSnake(oldArr, newArr, oldStart, oldEnd, newStart, newEnd, vf, vb, offset);
+    myersConquer(oldArr, newArr, oldStart, snake.startOld, newStart, snake.startNew, vf, vb, offset, changes);
+    const snakeLen = snake.endOld - snake.startOld;
+    if (snakeLen > 0) {
+      appendChange(changes, 'common', snake.startOld, snake.startNew, snakeLen);
+    }
+    myersConquer(oldArr, newArr, snake.endOld, oldEnd, snake.endNew, newEnd, vf, vb, offset, changes);
+  }
+
+  if (suffixLen > 0) {
+    appendChange(changes, 'common', oldEnd, newEnd, suffixLen);
+  }
 }
 
 self.onmessage = function(event) {
