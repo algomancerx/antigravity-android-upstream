@@ -1600,6 +1600,553 @@ function installClipboardImageInterceptor() {
 }
 
 /**
+ * patches/mobile_bridge/scroll_top.js - floating Scroll-to-Top button for long conversations.
+ *
+ * Ports Desktop v2.40.0's floating scroll-to-top control in a thumb-friendly mobile form:
+ * - Tracks the active vertical scroll container via capture-phase scroll events.
+ * - Ignores short containers, code blocks, textareas, and narrow sidebars.
+ * - Shows a compact theme-matched circular button when scrolled down >= 320px.
+ * - Tapping smoothly returns to top: 0 (respecting prefers-reduced-motion).
+ */
+var scrollTopButton = null;
+var scrollTopTarget = null;
+var scrollTopLastY = 0;
+var scrollTopHideTimer = 0;
+var scrollTopInstalled = false;
+
+function ensureScrollTopStyles() {
+  if (!doc || doc.getElementById('ag-mb-scroll-top-styles')) return;
+  var style = doc.createElement('style');
+  style.id = 'ag-mb-scroll-top-styles';
+  style.textContent = [
+    '#ag-mb-scroll-top {',
+    '  position: fixed;',
+    '  right: max(14px, env(safe-area-inset-right));',
+    '  bottom: max(92px, calc(env(safe-area-inset-bottom) + 78px));',
+    '  z-index: 2147482990;',
+    '  width: 40px; height: 40px;',
+    '  border-radius: 999px;',
+    '  border: 1px solid var(--border, rgba(148,163,184,0.32));',
+    '  background: var(--background, rgba(15,23,42,0.92));',
+    '  color: var(--foreground, #f8fafc);',
+    '  box-shadow: 0 6px 20px rgba(0,0,0,0.28);',
+    '  display: flex; align-items: center; justify-content: center;',
+    '  padding: 0; cursor: pointer;',
+    '  opacity: 0; pointer-events: none;',
+    '  transform: translateY(8px) scale(0.94);',
+    '  transition: opacity 0.16s ease, transform 0.16s ease;',
+    '  -webkit-tap-highlight-color: transparent;',
+    '}',
+    '#ag-mb-scroll-top.ag-mb-visible {',
+    '  opacity: 0.94; pointer-events: auto;',
+    '  transform: translateY(0) scale(1);',
+    '}',
+    '#ag-mb-scroll-top:active { transform: translateY(1px) scale(0.95); }',
+    '@media (prefers-reduced-motion: reduce) {',
+    '  #ag-mb-scroll-top { transition: none; }',
+    '}'
+  ].join('\n');
+  (doc.head || doc.documentElement).appendChild(style);
+}
+
+function getOrCreateScrollTopButton() {
+  if (!doc || !doc.body) return null;
+  if (scrollTopButton && scrollTopButton.isConnected) return scrollTopButton;
+  ensureScrollTopStyles();
+  var btn = doc.createElement('button');
+  btn.id = 'ag-mb-scroll-top';
+  btn.type = 'button';
+  btn.setAttribute('data-ag-mobile-bridge', 'true');
+  btn.setAttribute('aria-label', 'Scroll to top');
+  btn.setAttribute('title', 'Scroll to top');
+  btn.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>';
+  btn.addEventListener('click', function (ev) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    scrollActiveConversationToTop();
+  });
+  doc.body.appendChild(btn);
+  scrollTopButton = btn;
+  return btn;
+}
+
+function isEligibleScrollContainer(el) {
+  if (!el || el === doc) return false;
+  if (isOwnBridgeElement(el)) return false;
+  if (el === doc.documentElement || el === doc.body) {
+    var rootScrollH = Math.max(
+      (doc.documentElement && doc.documentElement.scrollHeight) || 0,
+      (doc.body && doc.body.scrollHeight) || 0
+    );
+    var viewH = global.innerHeight || 0;
+    return rootScrollH > viewH + 240;
+  }
+  var tag = (el.tagName || '').toUpperCase();
+  if (tag === 'TEXTAREA' || tag === 'PRE' || tag === 'CODE' || tag === 'SELECT') return false;
+  var clientH = el.clientHeight || 0;
+  var scrollH = el.scrollHeight || 0;
+  var clientW = el.clientWidth || 0;
+  var viewW = global.innerWidth || 0;
+  if (scrollH < clientH + 240 || clientH < 200) return false;
+  // Ignore narrow sidebars/drawers on wider layouts.
+  if (viewW > 480 && clientW > 0 && clientW < Math.min(280, viewW * 0.45)) return false;
+  return true;
+}
+
+function getContainerScrollTop(el) {
+  if (!el) return 0;
+  if (el === doc || el === doc.documentElement || el === doc.body) {
+    return global.scrollY || global.pageYOffset || (doc.documentElement && doc.documentElement.scrollTop) || 0;
+  }
+  return el.scrollTop || 0;
+}
+
+function setScrollTopVisible(visible) {
+  var btn = scrollTopButton || (visible ? getOrCreateScrollTopButton() : null);
+  if (!btn) return;
+  if (visible) {
+    btn.classList.add('ag-mb-visible');
+  } else {
+    btn.classList.remove('ag-mb-visible');
+  }
+}
+
+function prefersReducedMotion() {
+  try {
+    return !!(global.matchMedia && global.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  } catch (_) {
+    return false;
+  }
+}
+
+function scrollActiveConversationToTop() {
+  var target = scrollTopTarget;
+  if (!target || !isEligibleScrollContainer(target)) {
+    target = doc && (doc.scrollingElement || doc.documentElement || doc.body);
+  }
+  if (!target) return;
+  var behavior = prefersReducedMotion() ? 'auto' : 'smooth';
+  try {
+    if (typeof target.scrollTo === 'function') {
+      target.scrollTo({ top: 0, behavior: behavior });
+    } else if (target === doc.documentElement || target === doc.body) {
+      global.scrollTo(0, 0);
+    } else {
+      target.scrollTop = 0;
+    }
+  } catch (_) {
+    try { target.scrollTop = 0; } catch (__) {}
+  }
+  scrollTopLastY = 0;
+  setScrollTopVisible(false);
+}
+
+function onScrollCapture(ev) {
+  var target = ev && ev.target;
+  if (target === doc) {
+    target = doc.scrollingElement || doc.documentElement || doc.body;
+  }
+  if (!isEligibleScrollContainer(target)) return;
+
+  var y = getContainerScrollTop(target);
+  if (scrollTopTarget !== target) {
+    scrollTopTarget = target;
+    scrollTopLastY = y;
+  }
+
+  var maxScroll = Math.max(0, (target.scrollHeight || 0) - (target.clientHeight || global.innerHeight || 0));
+  var delta = y - scrollTopLastY;
+  scrollTopLastY = y;
+
+  if (y < 260 || maxScroll < 240) {
+    setScrollTopVisible(false);
+    return;
+  }
+
+  // Reveal when user scrolls up away from the bottom, or is well above the bottom.
+  if (delta < -6 || (y >= 420 && y < maxScroll - 160)) {
+    setScrollTopVisible(true);
+    if (scrollTopHideTimer) clearTimeout(scrollTopHideTimer);
+    scrollTopHideTimer = setTimeout(function () {
+      scrollTopHideTimer = 0;
+      if (getContainerScrollTop(scrollTopTarget) < 260) {
+        setScrollTopVisible(false);
+      }
+    }, 4500);
+  } else if (delta > 16 && y > maxScroll - 80) {
+    setScrollTopVisible(false);
+  }
+}
+
+function installScrollToTop() {
+  if (!doc || scrollTopInstalled) return;
+  scrollTopInstalled = true;
+  doc.addEventListener('scroll', onScrollCapture, { capture: true, passive: true });
+}
+
+/**
+ * patches/mobile_bridge/terminal_scroll.js - touch scrolling & inertia for xterm.js v6.
+ *
+ * Antigravity bundles xterm.js v6, which replaces native overflow scrolling on
+ * `.xterm-viewport` with a custom `.xterm-scrollable-element` that only listens
+ * for mouse `wheel` events. On Android WebView this prevents finger swiping from
+ * scrolling the terminal scrollback buffer.
+ *
+ * This patch adds:
+ * - `touch-action: none` and `overscroll-behavior: contain` on `.xterm` surfaces
+ *   so vertical drags do not leak to the parent chat/page.
+ * - Single-finger touch-to-WheelEvent forwarding with a small tap threshold so
+ *   tapping still focuses the terminal and opens the keyboard.
+ * - Interruptible momentum/inertia fling on release.
+ */
+var terminalScrollInstalled = false;
+
+function ensureTerminalScrollStyles() {
+  if (!doc || doc.getElementById('ag-mb-terminal-scroll-styles')) return;
+  var style = doc.createElement('style');
+  style.id = 'ag-mb-terminal-scroll-styles';
+  style.textContent = [
+    '.xterm,',
+    '.xterm .xterm-scrollable-element,',
+    '.xterm .xterm-viewport,',
+    '.xterm .xterm-screen {',
+    '  touch-action: none !important;',
+    '  overscroll-behavior: contain;',
+    '}'
+  ].join('\n');
+  (doc.head || doc.documentElement).appendChild(style);
+}
+
+function findTerminalScrollTarget(el) {
+  if (!el || !el.closest) return null;
+  // Let xterm's own scrollbar thumb drag handle touches on the scrollbar.
+  if (el.closest('.scrollbar, .slider')) return null;
+  var xterm = el.closest('.xterm');
+  if (!xterm) return null;
+  return xterm.querySelector('.xterm-scrollable-element') || xterm.querySelector('.xterm-screen') || xterm;
+}
+
+function dispatchTerminalWheel(target, dx, dy, clientX, clientY) {
+  if (!target || (!dx && !dy)) return;
+  try {
+    var ev = new WheelEvent('wheel', {
+      deltaX: dx,
+      deltaY: dy,
+      deltaMode: 0,
+      bubbles: true,
+      cancelable: true,
+      clientX: clientX || 0,
+      clientY: clientY || 0
+    });
+    target.dispatchEvent(ev);
+  } catch (_) {}
+}
+
+function installTerminalTouchScroll() {
+  if (!doc || terminalScrollInstalled) return;
+  terminalScrollInstalled = true;
+  ensureTerminalScrollStyles();
+
+  var DRAG_THRESHOLD_PX = 4;
+  var MIN_VELOCITY = 0.08; // px/ms
+  var MAX_VELOCITY = 3.5;  // px/ms
+  var FRICTION = 0.94;     // per ~16.6ms frame
+
+  var activeTarget = null;
+  var startX = 0;
+  var startY = 0;
+  var lastX = 0;
+  var lastY = 0;
+  var lastTime = 0;
+  var velocityY = 0;
+  var dragging = false;
+  var momentumRaf = 0;
+
+  function stopMomentum() {
+    if (momentumRaf) {
+      try { global.cancelAnimationFrame(momentumRaf); } catch (_) {}
+      momentumRaf = 0;
+    }
+  }
+
+  function resetGesture() {
+    activeTarget = null;
+    dragging = false;
+    velocityY = 0;
+  }
+
+  doc.addEventListener('touchstart', function (ev) {
+    stopMomentum();
+    if (!ev || !ev.touches || ev.touches.length !== 1) {
+      resetGesture();
+      return;
+    }
+    var target = findTerminalScrollTarget(ev.target);
+    if (!target) {
+      resetGesture();
+      return;
+    }
+    var t = ev.touches[0];
+    activeTarget = target;
+    startX = lastX = t.clientX;
+    startY = lastY = t.clientY;
+    lastTime = Date.now();
+    velocityY = 0;
+    dragging = false;
+  }, { passive: true });
+
+  doc.addEventListener('touchmove', function (ev) {
+    if (!activeTarget || !ev || !ev.touches || ev.touches.length !== 1) {
+      return;
+    }
+    var t = ev.touches[0];
+    var now = Date.now();
+    var dx = lastX - t.clientX;
+    var dy = lastY - t.clientY;
+    var dt = Math.max(1, now - lastTime);
+
+    if (!dragging) {
+      var totalX = Math.abs(t.clientX - startX);
+      var totalY = Math.abs(t.clientY - startY);
+      if (totalX < DRAG_THRESHOLD_PX && totalY < DRAG_THRESHOLD_PX) {
+        return;
+      }
+      dragging = true;
+    }
+
+    if (ev.cancelable) {
+      ev.preventDefault();
+    }
+
+    var instVy = dy / dt;
+    velocityY = velocityY * 0.4 + instVy * 0.6;
+    if (velocityY > MAX_VELOCITY) velocityY = MAX_VELOCITY;
+    if (velocityY < -MAX_VELOCITY) velocityY = -MAX_VELOCITY;
+
+    var sendX = (Math.abs(dx) > Math.abs(dy) * 1.2) ? dx : 0;
+    var sendY = sendX ? 0 : dy;
+    dispatchTerminalWheel(activeTarget, sendX, sendY, t.clientX, t.clientY);
+
+    lastX = t.clientX;
+    lastY = t.clientY;
+    lastTime = now;
+  }, { passive: false });
+
+  doc.addEventListener('touchend', function () {
+    var target = activeTarget;
+    var wasDragging = dragging;
+    var vy = velocityY;
+    var endX = lastX;
+    var endY = lastY;
+    var elapsed = Date.now() - lastTime;
+    resetGesture();
+
+    if (!wasDragging || !target || elapsed > 120 || Math.abs(vy) < MIN_VELOCITY) {
+      return;
+    }
+
+    var lastFrame = Date.now();
+    function step() {
+      var now = Date.now();
+      var dt = Math.min(34, Math.max(8, now - lastFrame));
+      lastFrame = now;
+
+      var deltaY = vy * dt;
+      if (Math.abs(deltaY) < 0.5 || Math.abs(vy) < 0.02) {
+        momentumRaf = 0;
+        return;
+      }
+      if (!target.isConnected) {
+        momentumRaf = 0;
+        return;
+      }
+      dispatchTerminalWheel(target, 0, deltaY, endX, endY);
+      vy *= Math.pow(FRICTION, dt / 16.67);
+      momentumRaf = global.requestAnimationFrame(step);
+    }
+    momentumRaf = global.requestAnimationFrame(step);
+  }, { passive: true });
+
+  doc.addEventListener('touchcancel', function () {
+    stopMomentum();
+    resetGesture();
+  }, { passive: true });
+}
+
+/**
+ * patches/mobile_bridge/image_zoom.js - touch pinch-zoom & double-tap zoom for lightbox images.
+ *
+ * Ports Desktop v2.42.0's image lightbox zoom + touch-zoom fix for Android WebView:
+ * - Only activates on images inside modal/dialog/lightbox overlays.
+ * - Supports 2-finger pinch zoom (1x–4x), 1-finger pan while zoomed, and double-tap toggle (1x <-> 2.2x).
+ * - Calls preventDefault() only during active pinch/zoomed pan so full-window WebView zoom
+ *   and accidental long-press context menus are avoided.
+ */
+var imageZoomInstalled = false;
+var imageZoomState = {
+  img: null,
+  scale: 1,
+  tx: 0,
+  ty: 0,
+  pinchStartDist: 0,
+  pinchStartScale: 1,
+  panStartX: 0,
+  panStartY: 0,
+  panStartTx: 0,
+  panStartTy: 0,
+  lastTapTime: 0,
+  lastTapImg: null,
+  mode: 'none'
+};
+
+var MIN_IMAGE_ZOOM = 1;
+var MAX_IMAGE_ZOOM = 4;
+var DOUBLE_TAP_ZOOM = 2.2;
+var DOUBLE_TAP_MS = 300;
+
+function isLightboxImage(el) {
+  if (!el || (el.tagName || '').toUpperCase() !== 'IMG') return false;
+  if (isOwnBridgeElement(el)) return false;
+  if (typeof el.closest !== 'function') return false;
+  try {
+    return !!el.closest('[role="dialog"], [aria-modal="true"], [data-lightbox], .lightbox, .image-lightbox');
+  } catch (_) {
+    return false;
+  }
+}
+
+function clampImageZoom(val) {
+  return Math.max(MIN_IMAGE_ZOOM, Math.min(MAX_IMAGE_ZOOM, val));
+}
+
+function touchDistance(t1, t2) {
+  var dx = (t2.clientX || 0) - (t1.clientX || 0);
+  var dy = (t2.clientY || 0) - (t1.clientY || 0);
+  return Math.sqrt(dx * dx + dy * dy);
+}
+
+function applyImageZoomTransform(img, scale, tx, ty) {
+  if (!img || !img.style) return;
+  if (scale <= 1.01) {
+    img.style.transform = '';
+    img.style.touchAction = '';
+    imageZoomState.scale = 1;
+    imageZoomState.tx = 0;
+    imageZoomState.ty = 0;
+    return;
+  }
+  img.style.touchAction = 'none';
+  img.style.transformOrigin = 'center center';
+  img.style.willChange = 'transform';
+  img.style.transform = 'translate3d(' + tx.toFixed(1) + 'px,' + ty.toFixed(1) + 'px,0) scale(' + scale.toFixed(3) + ')';
+}
+
+function resetImageZoom() {
+  if (imageZoomState.img) {
+    applyImageZoomTransform(imageZoomState.img, 1, 0, 0);
+  }
+  imageZoomState.img = null;
+  imageZoomState.scale = 1;
+  imageZoomState.tx = 0;
+  imageZoomState.ty = 0;
+  imageZoomState.mode = 'none';
+}
+
+function onImageTouchStart(ev) {
+  var target = ev && ev.target;
+  if (!isLightboxImage(target)) return;
+  var touches = ev.touches || [];
+  if (imageZoomState.img && imageZoomState.img !== target) {
+    resetImageZoom();
+  }
+  imageZoomState.img = target;
+
+  if (touches.length === 2) {
+    imageZoomState.mode = 'pinch';
+    imageZoomState.pinchStartDist = Math.max(1, touchDistance(touches[0], touches[1]));
+    imageZoomState.pinchStartScale = imageZoomState.scale || 1;
+    if (ev.cancelable) ev.preventDefault();
+    return;
+  }
+
+  if (touches.length === 1) {
+    var now = Date.now();
+    if (imageZoomState.lastTapImg === target && (now - imageZoomState.lastTapTime) < DOUBLE_TAP_MS) {
+      imageZoomState.lastTapTime = 0;
+      if (imageZoomState.scale > 1.05) {
+        applyImageZoomTransform(target, 1, 0, 0);
+      } else {
+        imageZoomState.scale = DOUBLE_TAP_ZOOM;
+        imageZoomState.tx = 0;
+        imageZoomState.ty = 0;
+        applyImageZoomTransform(target, DOUBLE_TAP_ZOOM, 0, 0);
+      }
+      if (ev.cancelable) ev.preventDefault();
+      imageZoomState.mode = 'none';
+      return;
+    }
+    imageZoomState.lastTapTime = now;
+    imageZoomState.lastTapImg = target;
+
+    if (imageZoomState.scale > 1.05) {
+      imageZoomState.mode = 'pan';
+      imageZoomState.panStartX = touches[0].clientX || 0;
+      imageZoomState.panStartY = touches[0].clientY || 0;
+      imageZoomState.panStartTx = imageZoomState.tx || 0;
+      imageZoomState.panStartTy = imageZoomState.ty || 0;
+    } else {
+      imageZoomState.mode = 'none';
+    }
+  }
+}
+
+function onImageTouchMove(ev) {
+  if (!imageZoomState.img || imageZoomState.mode === 'none') return;
+  var touches = ev.touches || [];
+  if (imageZoomState.mode === 'pinch' && touches.length === 2) {
+    var dist = Math.max(1, touchDistance(touches[0], touches[1]));
+    var nextScale = clampImageZoom(imageZoomState.pinchStartScale * (dist / imageZoomState.pinchStartDist));
+    imageZoomState.scale = nextScale;
+    applyImageZoomTransform(imageZoomState.img, nextScale, imageZoomState.tx, imageZoomState.ty);
+    if (ev.cancelable) ev.preventDefault();
+    return;
+  }
+  if (imageZoomState.mode === 'pan' && touches.length === 1 && imageZoomState.scale > 1.05) {
+    var dx = (touches[0].clientX || 0) - imageZoomState.panStartX;
+    var dy = (touches[0].clientY || 0) - imageZoomState.panStartY;
+    imageZoomState.tx = imageZoomState.panStartTx + dx;
+    imageZoomState.ty = imageZoomState.panStartTy + dy;
+    applyImageZoomTransform(imageZoomState.img, imageZoomState.scale, imageZoomState.tx, imageZoomState.ty);
+    if (ev.cancelable) ev.preventDefault();
+  }
+}
+
+function onImageTouchEnd(ev) {
+  var touches = ev && ev.touches ? ev.touches : [];
+  if (touches.length === 0) {
+    imageZoomState.mode = 'none';
+    if (imageZoomState.img && imageZoomState.scale <= 1.05) {
+      applyImageZoomTransform(imageZoomState.img, 1, 0, 0);
+    }
+  } else if (touches.length === 1 && imageZoomState.mode === 'pinch' && imageZoomState.scale > 1.05) {
+    imageZoomState.mode = 'pan';
+    imageZoomState.panStartX = touches[0].clientX || 0;
+    imageZoomState.panStartY = touches[0].clientY || 0;
+    imageZoomState.panStartTx = imageZoomState.tx || 0;
+    imageZoomState.panStartTy = imageZoomState.ty || 0;
+  }
+}
+
+function installImageLightboxZoom() {
+  if (!doc || imageZoomInstalled) return;
+  imageZoomInstalled = true;
+  doc.addEventListener('touchstart', onImageTouchStart, { capture: true, passive: false });
+  doc.addEventListener('touchmove', onImageTouchMove, { capture: true, passive: false });
+  doc.addEventListener('touchend', onImageTouchEnd, { capture: true, passive: true });
+  doc.addEventListener('touchcancel', onImageTouchEnd, { capture: true, passive: true });
+}
+
+/**
  * patches/mobile_bridge/controls.js - native Settings "Android Tools" section.
  *
  * Keeps the chat and Swarm screens 100% clean (zero floating pill overlay!).
@@ -1618,70 +2165,71 @@ function ensureBridgeStyles() {
   style.id = 'ag-mb-styles';
   style.textContent = [
     '#ag-mb-settings-section {',
-    '  margin-top: 20px;',
-    '  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;',
+    '  font-family: inherit;',
+    '  color: var(--foreground, inherit);',
     '}',
     '.ag-mb-sec-heading {',
-    '  font-size: 13px; font-weight: 600; opacity: 0.9; margin-bottom: 8px;',
+    '  font-size: inherit; font-weight: 500; margin: 0; color: var(--foreground, inherit);',
     '}',
     '.ag-mb-card {',
     '  border-radius: 12px; overflow: hidden;',
-    '  border: 1px solid rgba(148,163,184,0.22);',
-    '  background: rgba(15,23,42,0.22);',
-    '}',
-    'html.light .ag-mb-card {',
-    '  border-color: rgba(15,23,42,0.12); background: rgba(15,23,42,0.02);',
+    '  border: 1px solid var(--border, rgba(148,163,184,0.22));',
+    '  background: transparent;',
     '}',
     '.ag-mb-row {',
     '  display: flex; align-items: center; justify-content: space-between; gap: 12px;',
-    '  padding: 12px 14px; border-top: 1px solid rgba(148,163,184,0.14);',
+    '  padding: 10px 14px; border-top: 1px solid var(--border, rgba(148,163,184,0.16));',
+    '  background: transparent;',
     '}',
     '.ag-mb-row:first-child { border-top: 0; }',
     '.ag-mb-row-col {',
     '  display: flex; flex-direction: column; gap: 6px;',
-    '  padding: 12px 14px; border-top: 1px solid rgba(148,163,184,0.14);',
+    '  padding: 10px 14px; border-top: 1px solid var(--border, rgba(148,163,184,0.16));',
+    '  background: transparent;',
     '}',
     '.ag-mb-row-label { display: flex; flex-direction: column; gap: 2px; min-width: 0; }',
-    '.ag-mb-row-title { font-weight: 600; font-size: 13px; }',
-    '.ag-mb-row-sub { font-size: 12px; opacity: 0.7; }',
+    '.ag-mb-row-title { font-weight: 400; font-size: inherit; color: var(--foreground, inherit); }',
+    '.ag-mb-row-sub { font-size: 12px; color: var(--muted-foreground, rgba(148,163,184,0.75)); }',
     '.ag-mb-toggle {',
-    '  position: relative; width: 42px; height: 24px; flex: 0 0 auto; border: 0;',
-    '  border-radius: 999px; background: rgba(148,163,184,0.38); cursor: pointer;',
-    '  padding: 0; transition: background 0.16s ease;',
+    '  position: relative; width: 40px; height: 22px; flex: 0 0 auto;',
+    '  border: 1px solid var(--border, rgba(148,163,184,0.25));',
+    '  border-radius: 999px; background: var(--muted, rgba(148,163,184,0.25)); cursor: pointer;',
+    '  padding: 0; transition: background 0.16s ease, border-color 0.16s ease;',
     '}',
-    '.ag-mb-toggle[aria-checked="true"] { background: #38bdf8; }',
-    'html.light .ag-mb-toggle[aria-checked="true"] { background: #0284c7; }',
+    '.ag-mb-toggle[aria-checked="true"] {',
+    '  background: var(--primary, #2F71E3); border-color: var(--primary, #2F71E3);',
+    '}',
     '.ag-mb-toggle::after {',
-    '  content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px;',
-    '  border-radius: 50%; background: #ffffff; transition: transform 0.16s ease;',
+    '  content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px;',
+    '  border-radius: 50%; background: var(--primary-foreground, #ffffff); transition: transform 0.16s ease;',
     '}',
     '.ag-mb-toggle[aria-checked="true"]::after { transform: translateX(18px); }',
     '.ag-mb-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }',
     '.ag-mb-chip {',
     '  height: 30px; padding: 0 10px; border-radius: 8px; cursor: pointer;',
-    '  border: 1px solid rgba(148,163,184,0.28); background: rgba(56,189,248,0.12);',
-    '  color: inherit; font: 600 12px/1 monospace;',
+    '  border: 1px solid var(--border, rgba(148,163,184,0.25)); background: transparent;',
+    '  color: var(--foreground, inherit); font: 500 12px/1 var(--font-mono, ui-monospace, monospace);',
     '}',
     '.ag-mb-custom { display: flex; gap: 6px; margin-top: 4px; }',
     '.ag-mb-input {',
     '  flex: 1; min-width: 0; height: 34px; padding: 0 10px; border-radius: 8px;',
-    '  border: 1px solid rgba(148,163,184,0.3); background: rgba(148,163,184,0.08);',
-    '  color: inherit; font: 12px/1 monospace;',
+    '  border: 1px solid var(--border, rgba(148,163,184,0.25)); background: transparent;',
+    '  color: var(--foreground, inherit); font: 12px/1 var(--font-mono, ui-monospace, monospace);',
     '}',
     '.ag-mb-btn {',
     '  height: 34px; padding: 0 12px; border-radius: 8px; border: 0; cursor: pointer;',
-    '  background: #38bdf8; color: #082f49; font-weight: 700; font-size: 12px;',
+    '  background: var(--primary, #2F71E3); color: var(--primary-foreground, #ffffff);',
+    '  font-weight: 500; font-size: 12px; font-family: inherit;',
     '}',
-    'html.light .ag-mb-btn { background: #0284c7; color: #ffffff; }',
     '.ag-mb-btn-secondary {',
     '  height: 34px; padding: 0 12px; border-radius: 8px; cursor: pointer;',
-    '  border: 1px solid rgba(148,163,184,0.32); background: rgba(148,163,184,0.12);',
-    '  color: inherit; font-weight: 600; font-size: 12px;',
+    '  border: 1px solid var(--border, rgba(148,163,184,0.25)); background: transparent;',
+    '  color: var(--foreground, inherit); font-weight: 500; font-size: 12px; font-family: inherit;',
     '}',
     '.ag-mb-btn[data-active="true"] { background: #ef4444; color: #ffffff; }',
     '.ag-mb-voice-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }',
-    '.ag-mb-voice-status { font-size: 12px; opacity: 0.74; }',
-    '#ag-mb-voice-interim { font-size: 12px; opacity: 0.85; font-style: italic; display: none; }',
+    '.ag-mb-voice-status { font-size: 12px; color: var(--muted-foreground, rgba(148,163,184,0.75)); }',
+    '#ag-mb-voice-interim { font-size: 12px; color: var(--muted-foreground, inherit); font-style: italic; display: none; }',
     '#ag-mb-voice-interim.ag-mb-visible { display: block; }',
     '#ag-mb-drawer-share { width: 100%; display: none; }',
     '#ag-mb-drawer-share.ag-mb-visible { display: block; }',
@@ -1690,20 +2238,15 @@ function ensureBridgeStyles() {
     '  z-index: 2147483001; width: min(320px, calc(100vw - 24px));',
     '  max-height: calc(100vh - 64px); overflow-y: auto; overscroll-behavior: contain;',
     '  border-radius: 14px; padding: 14px;',
-    '  border: 1px solid rgba(148,163,184,0.28);',
-    '  background: rgba(15,23,42,0.97); color: #f1f5f9;',
-    '  backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);',
+    '  border: 1px solid var(--border, rgba(148,163,184,0.25));',
+    '  background: var(--background, #0f172a); color: var(--foreground, #f1f5f9);',
     '  box-shadow: 0 18px 42px rgba(0,0,0,0.48);',
-    '  font: 13px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;',
+    '  font-family: inherit; font-size: 13px; line-height: 1.35;',
     '  display: none;',
     '}',
     '#ag-mb-drawer.ag-mb-open { display: block; }',
-    'html.light #ag-mb-drawer {',
-    '  background: rgba(255,255,255,0.98); color: #0f172a;',
-    '  border-color: rgba(15,23,42,0.14); box-shadow: 0 18px 42px rgba(15,23,42,0.2);',
-    '}',
     '.ag-mb-hdr { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }',
-    '.ag-mb-title { font-size: 14px; font-weight: 700; }',
+    '.ag-mb-title { font-size: 14px; font-weight: 500; }',
     '.ag-mb-close {',
     '  width: 28px; height: 28px; border: 0; border-radius: 8px; cursor: pointer;',
     '  background: transparent; color: inherit; font-size: 18px; line-height: 1;',
@@ -1712,28 +2255,27 @@ function ensureBridgeStyles() {
     '  position: fixed; left: 10px; right: 10px; top: max(10px, env(safe-area-inset-top));',
     '  z-index: 2147483002; display: flex; align-items: center; gap: 8px;',
     '  padding: 8px 10px; border-radius: 12px;',
-    '  border: 1px solid rgba(56,189,248,0.45); background: rgba(15,23,42,0.95); color: #f8fafc;',
+    '  border: 1px solid var(--primary, #2F71E3); background: var(--background, #0f172a); color: var(--foreground, #f8fafc);',
     '  box-shadow: 0 8px 24px rgba(0,0,0,0.34);',
-    '  font: 600 12px/1.3 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;',
+    '  font-family: inherit; font-size: 12px; font-weight: 500; line-height: 1.3;',
     '}',
-    'html.light #ag-mb-share-banner { background: rgba(255,255,255,0.98); color: #0f172a; border-color: rgba(2,132,199,0.4); }',
     '.ag-mb-share-action {',
     '  flex: 1; text-align: left; border: 0; background: transparent; color: inherit;',
     '  font: inherit; padding: 4px 2px; cursor: pointer;',
     '}',
     '.ag-mb-share-close {',
     '  width: 28px; height: 28px; flex: 0 0 auto; border: 0; border-radius: 8px;',
-    '  background: rgba(148,163,184,0.18); color: inherit; font-size: 17px; cursor: pointer;',
+    '  background: var(--muted, rgba(148,163,184,0.18)); color: inherit; font-size: 17px; cursor: pointer;',
     '}',
     '#ag-mb-toast {',
     '  position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%);',
     '  z-index: 2147483003; padding: 8px 14px; border-radius: 999px;',
-    '  background: rgba(15,23,42,0.92); color: #f8fafc; border: 1px solid rgba(148,163,184,0.28);',
-    '  font: 600 12px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;',
+    '  background: var(--background, rgba(15,23,42,0.92)); color: var(--foreground, #f8fafc);',
+    '  border: 1px solid var(--border, rgba(148,163,184,0.28));',
+    '  font-family: inherit; font-size: 12px; font-weight: 500; line-height: 1.2;',
     '  box-shadow: 0 6px 20px rgba(0,0,0,0.3); pointer-events: none; max-width: calc(100vw - 32px);',
     '  text-align: center;',
-    '}',
-    'html.light #ag-mb-toast { background: rgba(15,23,42,0.88); color: #ffffff; }'
+    '}'
   ].join('\n');
   (doc.head || doc.documentElement).appendChild(style);
 }
@@ -2094,8 +2636,8 @@ function isSettingsHeadingPresent(el) {
 function findSettingsInjectionHost() {
   if (!doc) return null;
 
-  // 1. Primary: match v2.35.2 Settings page wrapper (YU component), which renders
-  //    <h2>Appearance|Application|General</h2> inside a max-w-2xl column followed by
+  // 1. Primary: match v2.35.2 / v2.42.0 Settings page wrapper (YU component), which renders
+  //    <h2>Appearance|Application|General|Preferences|System</h2> inside a max-w-2xl column followed by
   //    a sibling content container (<div class="flex flex-col gap-8 w-full">).
   //    Using h2 avoids latching onto <h3>General</h3> subsections inside Account or
   //    Notifications screens. Do not reject opacity:0 during entrance transitions.
@@ -2109,7 +2651,7 @@ function findSettingsInjectionHost() {
     var ph = pageHeadings[p];
     if (!ph || isOwnBridgeElement(ph)) continue;
     var pText = (ph.textContent || '').trim();
-    if (!/^(Appearance|Application|General)$/i.test(pText)) continue;
+    if (!/^(Appearance|Application|General|Preferences|System)$/i.test(pText)) continue;
     if (!isSettingsHeadingPresent(ph)) continue;
 
     // Walk up to the YU page column (contains header block + children container).
@@ -2150,7 +2692,7 @@ function findSettingsInjectionHost() {
       var headings = w.querySelectorAll ? w.querySelectorAll('h1, h2, h3, [role="heading"]') : [];
       for (var h = 0; h < headings.length; h++) {
         var hText = (headings[h].textContent || '').trim();
-        if (/^(Appearance|Application)$/i.test(hText)) {
+        if (/^(Appearance|Application|General|Preferences|System)$/i.test(hText)) {
           headingMatch = true;
           break;
         }
@@ -2164,7 +2706,7 @@ function findSettingsInjectionHost() {
     }
 
     var txt = ((card.textContent || '') + ' ' + (section.textContent || '') + ' ' + (screen.textContent || '')).slice(0, 1600);
-    if (/\b(Appearance|Application)\b/.test(txt) && /\b(Theme|Contrast|Font|Chat|Terminal|Conversation|General|Remote Control|Updates|Desktop Mode)\b/.test(txt)) {
+    if (/\b(Appearance|Application|Preferences|System)\b/.test(txt) && /\b(Theme|Contrast|Font|Chat|Terminal|Conversation|General|Remote Control|Updates|Desktop Mode|Voice|Permissions)\b/.test(txt)) {
       preferredHost = screen;
       break;
     }
@@ -2202,8 +2744,8 @@ function tryInjectSettingsSection() {
   section.className = 'space-y-2';
   section.setAttribute('data-ag-mobile-bridge', 'true');
 
-  var heading = doc.createElement('div');
-  heading.className = 'ag-mb-sec-heading text-sm font-medium text-foreground';
+  var heading = doc.createElement('h3');
+  heading.className = 'ag-mb-sec-heading m-0 font-medium text-foreground';
   heading.textContent = 'Android Tools';
 
   section.appendChild(heading);
@@ -2402,6 +2944,9 @@ function installMobileBridge() {
   installVoiceWebSocketHook();
   installMicTrackObserver();
   installClipboardImageInterceptor();
+  installScrollToTop();
+  installTerminalTouchScroll();
+  installImageLightboxZoom();
   installFocusTracking();
   mountQuickControls();
   // Drain any payload stashed by native before mobile_bridge.js executed.

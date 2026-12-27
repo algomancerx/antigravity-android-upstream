@@ -89,6 +89,7 @@ function installMobileBridge() {
   installMicTrackObserver();
   installClipboardImageInterceptor();
   installScrollToTop();
+  installTerminalTouchScroll();
   installImageLightboxZoom();
   installFocusTracking();
   mountQuickControls();
