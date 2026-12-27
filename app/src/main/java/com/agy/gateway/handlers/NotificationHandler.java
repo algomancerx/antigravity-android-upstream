@@ -193,8 +193,9 @@ public final class NotificationHandler {
         JSONObject resp = new JSONObject();
         try {
             String action = payload.optString("action", "post");
-            String tag = payload.optString("tag", "agy_task");
-            int id = payload.optInt("id", (int) (System.currentTimeMillis() % 100000));
+            String tag = sanitizeTag(payload.optString("tag", "agy_task"));
+            int defaultId = 6000 + Math.abs(tag.hashCode() % 1000);
+            int id = payload.has("id") ? payload.optInt("id", defaultId) : defaultId;
 
             if ("cancel".equalsIgnoreCase(action)) {
                 if (manager != null) {
@@ -221,6 +222,7 @@ public final class NotificationHandler {
             boolean indeterminate = payload.optBoolean("indeterminate", false)
                     || "indeterminate".equalsIgnoreCase(payload.optString("progress_mode"));
             boolean ongoing = payload.optBoolean("ongoing", false);
+            boolean silent = payload.optBoolean("silent", false);
             String defaultReplyLabel = payload.optString("reply_label", DEFAULT_REPLY_LABEL).trim();
             if (defaultReplyLabel.isEmpty()) {
                 defaultReplyLabel = DEFAULT_REPLY_LABEL;
@@ -232,7 +234,9 @@ public final class NotificationHandler {
             }
             boolean hasActions = actions != null && actions.length() > 0;
 
-            String defaultChannel = (isToolApproval || hasActions) ? CHANNEL_ALERTS : CHANNEL_TASKS;
+            String defaultChannel = (isToolApproval || hasActions)
+                    ? CHANNEL_ALERTS
+                    : (silent ? CHANNEL_SUBAGENTS : CHANNEL_TASKS);
             String channel = payload.optString("channel", defaultChannel);
             if (channel == null || channel.trim().isEmpty()) {
                 channel = defaultChannel;
@@ -263,6 +267,18 @@ public final class NotificationHandler {
                     .setSmallIcon(icon)
                     .setOngoing(ongoing)
                     .setAutoCancel(!ongoing);
+
+            if (silent) {
+                builder.setOnlyAlertOnce(true);
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                    builder.setSound(null);
+                }
+            }
+
+            PendingIntent contentPi = buildOpenAppIntent(tag, id);
+            if (contentPi != null) {
+                builder.setContentIntent(contentPi);
+            }
 
             if (message.length() > 40) {
                 builder.setStyle(new Notification.BigTextStyle().bigText(message));
@@ -369,6 +385,35 @@ public final class NotificationHandler {
             }
         }
         return resp;
+    }
+
+    public boolean areNotificationsEnabled() {
+        if (manager == null) {
+            return false;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            return manager.areNotificationsEnabled();
+        }
+        return true;
+    }
+
+    private PendingIntent buildOpenAppIntent(String tag, int id) {
+        try {
+            Intent openApp = new Intent();
+            openApp.setClassName(context.getPackageName(), "com.agy.ui.MainActivity");
+            openApp.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    | Intent.FLAG_ACTIVITY_NEW_TASK);
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                piFlags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            int reqCode = ("open:" + tag + ":" + id).hashCode();
+            return PendingIntent.getActivity(context, reqCode, openApp, piFlags);
+        } catch (Exception e) {
+            Log.w(TAG, "buildOpenAppIntent failed: " + e.getMessage());
+            return null;
+        }
     }
 
     private static JSONArray buildDefaultToolApprovalActions(String replyLabel) {

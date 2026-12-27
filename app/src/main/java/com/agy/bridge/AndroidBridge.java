@@ -4,6 +4,7 @@ import android.content.Context;
 import android.webkit.JavascriptInterface;
 
 import com.agy.core.VoiceForegroundService;
+import com.agy.gateway.handlers.NotificationHandler;
 import com.agy.runtime.RuntimeManager;
 import com.agy.shell.ShizukuBridge;
 import com.agy.theme.ThemeManager;
@@ -12,6 +13,8 @@ import com.agy.ui.extra.ClipboardImageReader;
 import com.agy.ui.extra.ExtraKeysBarView;
 import com.agy.ui.extra.LocalPreviewDialog;
 
+import org.json.JSONObject;
+
 import java.lang.ref.WeakReference;
 import java.nio.charset.Charset;
 import java.security.MessageDigest;
@@ -19,18 +22,24 @@ import java.security.SecureRandom;
 
 /**
  * Minimal, low-privilege JavaScript bridge for the app UI. It is visible to
- * embedded frames, so shell, notification, and arbitrary URL capabilities must
- * not be exposed here. Native-only getters below are intentionally unannotated.
+ * embedded frames, so shell and arbitrary URL capabilities must not be exposed
+ * here; privileged actions (blob save, voice, clipboard, preview, notifications)
+ * require the top-level document token via {@link #matchesNativeBridgeToken}.
+ * Native-only getters below are intentionally unannotated.
  */
 public final class AndroidBridge {
 
     private static final String REMOTE_PORTAL_URL = "https://antigravity.google.com";
+    private static final int MAX_NOTIFY_TITLE_CHARS = 120;
+    private static final int MAX_NOTIFY_BODY_CHARS = 500;
+    private static final int MAX_NOTIFY_TAG_CHARS = 64;
 
     private final Context appContext;
     private final UiBridge ui = new UiBridge();
     private final ThemeBridge themeBridge;
     private final EngineBridge engine;
     private final EngineConfigJson config;
+    private final NotificationHandler notificationHandler;
     private final String blobBridgeToken = createBlobBridgeToken();
     private volatile WeakReference<MainActivity> activityRef;
 
@@ -40,6 +49,7 @@ public final class AndroidBridge {
         this.themeBridge = new ThemeBridge(theme);
         this.engine = new EngineBridge(runtime);
         this.config = new EngineConfigJson(this.appContext, runtime, engine, shizuku, themeBridge);
+        this.notificationHandler = new NotificationHandler(this.appContext);
     }
 
     /** Host activity, used to dismiss the native splash once the UI has painted. */
@@ -313,6 +323,67 @@ public final class AndroidBridge {
     /** Native-only token inserted into the trusted top-level document. */
     public String getBlobBridgeToken() {
         return blobBridgeToken;
+    }
+
+    @JavascriptInterface
+    public boolean areNotificationsEnabled() {
+        return notificationHandler.areNotificationsEnabled();
+    }
+
+    /** Posts a native Android notification for the trusted top-level web UI. */
+    @JavascriptInterface
+    public boolean postNotification(String token, String title, String body, String tag, boolean silent) {
+        if (!matchesNativeBridgeToken(token)) {
+            return false;
+        }
+        try {
+            String safeTitle = clamp(title != null && !title.trim().isEmpty() ? title.trim() : "Antigravity",
+                    MAX_NOTIFY_TITLE_CHARS);
+            String safeBody = clamp(body != null ? body.trim() : "", MAX_NOTIFY_BODY_CHARS);
+            String safeTag = clamp(tag != null && !tag.trim().isEmpty() ? tag.trim() : "agy_web_task",
+                    MAX_NOTIFY_TAG_CHARS);
+
+            JSONObject payload = new JSONObject();
+            payload.put("action", "post");
+            payload.put("title", safeTitle);
+            payload.put("message", safeBody);
+            payload.put("tag", safeTag);
+            payload.put("silent", silent);
+            if (!silent) {
+                payload.put("channel", NotificationHandler.CHANNEL_ALERTS);
+            }
+            JSONObject resp = notificationHandler.handle(payload);
+            return resp.optBoolean("ok", false);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /** Cancels a previously posted web notification matching {@code tag}. */
+    @JavascriptInterface
+    public boolean cancelNotification(String token, String tag) {
+        if (!matchesNativeBridgeToken(token)) {
+            return false;
+        }
+        if (tag == null || tag.trim().isEmpty()) {
+            return false;
+        }
+        try {
+            JSONObject payload = new JSONObject();
+            payload.put("action", "cancel");
+            payload.put("tag", clamp(tag.trim(), MAX_NOTIFY_TAG_CHARS));
+            JSONObject resp = notificationHandler.handle(payload);
+            return resp.optBoolean("ok", false);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static String clamp(String s, int max) {
+        if (s.length() <= max) {
+            return s;
+        }
+        return s.substring(0, max);
     }
 
     /** Saves a downloaded blob only for scripts holding the top-level document token. */
